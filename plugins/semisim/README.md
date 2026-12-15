@@ -6,8 +6,11 @@ plugins work).
 | File | What |
 |---|---|
 | `engine.h`, `engine.cpp` | The reference engine. Plain C++17, no MiniScript dependencies |
+| `band.h` | Banded LU with partial pivoting (float or double) |
+| `strips.h` | Parallel strip solver for the Newton systems (exact LU, one thread per strip) |
 | `plugin.cpp` | MiniScript bindings: the `semisim` module |
 | `test.ms` | Tests of `semisim.bandSolve` |
+| `tests/strip_test.cpp` | Standalone test and benchmark of the strip solver (build command inside) |
 
 The engine is a port of `proto2d/semi2d.ms`, function by function, and the script stays
 as its float64 oracle: `proto2d/tests_native.ms` runs both on the same devices and compares
@@ -25,6 +28,8 @@ these functions directly.
   Scharfetter-Gummel fluxes and SRH recombination; floating-node voltages are eliminated
   with a Schur complement. DC bias continuation with step halving; backward-Euler time
   steps, split in halves on failure.
+- The Newton systems are solved exactly, by banded LU in vertical strips factored on
+  separate threads (`strips.h`; see below).
 - Precision: state and residuals in double; linear solves in float (the default from
   script) or double. With float64 residuals, a float32 linear solve still converges as
   fully as a float64 one on every test so far.
@@ -45,24 +50,49 @@ these functions directly.
 | `currentDensity(dev, carrier)` | [Jx, Jz] per cell |
 | `status(dev)` | time, lastDt, newtonTotal, lastIterations, message, and solver timings |
 | `setSingle(dev, single)` | float32 (1) or float64 (0) linear solves |
+| `setThreads(dev, threads)` | Strips (threads) for the Newton solver; 0: automatic (2) |
 | `bandSolve(rows, cols, vals, rhs, single)` | General banded solve from triplets |
 
 `info semisim.create` (and so on) shows each function's full note.
 
 ## Speed, and what next
 
-Jacobian assembly is cheap (0.35 ms for the 16.5k-unknown inverter). The banded LU
-factorization is nearly all of the time: about 16 ms per iteration in double and 10 ms in
-float on the inverter, and it grows as unknowns x (3 x rows)^2, so linearly with device
-width. On the same matrices Apple's Accelerate (`dgbtrf`/`sgbtrf`) is about 3x faster in
-double but only about 1.5x in float. That isn't enough to justify a platform-specific
-dependency.
+Jacobian assembly is cheap (0.35 ms for the 16.5k-unknown inverter); the LU
+factorization is nearly all the rest. Its cost grows as unknowns x (3 x rows)^2, so
+linearly with device width. Per Newton iteration on an Apple M6:
 
-Bigger gains need a different linear solver:
+| Device | Unknowns | float64, 1 strip | float64, 2 strips | float32, 1 strip | float32, 2 strips |
+|---|---|---|---|---|---|
+| MOSFET | 7680 | 8.2 ms | 4.5 ms | 4.4 ms | 2.4 ms |
+| Inverter | 16.5k | 19.9 ms | 11.1 ms | 9.7 ms | 5.6 ms |
 
-- **Parallel direct.** Split the device into vertical strips and factor them on separate
-  cores (SPIKE or substructuring). Exact, and suited to wide, shallow devices like a ring
-  oscillator; costs some extra arithmetic for the coupling between strips.
+### The strip solver
+
+The grid columns form a block-tridiagonal matrix. Separator columns split it into strips;
+each strip is factored on its own thread, carrying its coupling to the separators along,
+and the small separator system is solved last. It is exact: results agree with one strip
+to about 1e-14 (`proto2d/tests_native.ms` checks 1 to 6 strips on the inverter).
+
+- **Two strips** (the default) are eliminated toward the one separator between them, so
+  neither does more arithmetic than plain band LU: factorization takes half the time.
+- **More strips** add middle strips, which have separators on both sides. The far
+  separator's coupling fills in all along the strip, so a middle strip costs about 4x per
+  column; the layout makes them a quarter as wide as the end strips. Run one after
+  another, the strips then balance well. In parallel, though, on an M6 (2 "super" cores, 4
+  performance cores, 6 efficiency cores) the strips beyond the first two run 30-50%
+  slower, and 3 to 6 strips are all slower than 2. On a machine with more equally fast
+  cores, try `setThreads` with 4; the best case there is about 2.3x.
+
+### What next
+
+- **A faster kernel per core.** The band LU updates one pivot column at a time (rank-1),
+  which is memory-bound: it runs at about 10 GFMA/s in float, a fraction of one core's
+  peak. Blocking several pivot columns into a small matrix-matrix update, as LAPACK's
+  `xgbtrf` does, should be worth 2x or more, and it compounds with the strips. (Apple's
+  Accelerate `sgbtrf` was only 1.5x faster than ours, though, so measure first.)
+- **Fewer unknowns per column.** Oxide and metal cells carry dummy n and p unknowns (and
+  metal a dummy phi). Numbering only real unknowns would shrink the band about 10% on the
+  MOSFET rows, and the cost about 25%.
 - **Iterative.** Krylov (GMRES or BiCGStab) preconditioned by multigrid or incomplete LU.
   This is the route to 3D and to the GPU (design doc section 7), but it is a project in
   itself.

@@ -3,7 +3,8 @@
 // compares every terminal current, node voltage and field value.  The native
 // engine runs with float64 linear solves, then again with float32 (its
 // default); both should match the script to rounding error, since Newton's
-// residuals are float64 either way.
+// residuals are float64 either way.  Last, the native engine checks itself
+// across strip counts (see ../plugins/semisim/strips.h).
 // Run from this folder:  ../raylib-miniscript tests_native.ms   (about 40 s)
 
 import "semi2d"
@@ -170,6 +171,31 @@ for single in [0, 1]
 	check "switching transient: " + summary(compare(pr.script, pr.native)), agree(compare(pr.script, pr.native))
 	print "  " + speed(t)
 end for
+//----------------------------------------------------------------------
+print
+print "=== strip counts (native engine, float64) ==="
+print "The inverter, solved with its Newton systems factored in 1 to 6 strips"
+semi2d.nativeSingle = 0
+ref = null
+for threads in [1, 2, 3, 4, 6]
+	d = semi2d.makeInverter(12)
+	semisim.setThreads d.handle, threads
+	tStart = time
+	d.solveDC {"vdd": 40, "in": 12}
+	d.setBias "in", 20
+	d.step 1
+	t = time - tStart
+	strips = semisim.status(d.handle).strips
+	if ref == null then
+		ref = d
+		print "  1 strip: " + round(t, 2) + " s"
+		continue
+	end if
+	w = compare(ref, d)
+	check strips + " strips (" + round(t, 2) + " s): " + summary(w), agree(w) and strips == threads
+end for
+semi2d.nativeSingle = 1
+
 print
 if failures then print failures + " FAILED" else print "All passed."
 print "Total time: " + round(time - t0, 1) + " s"

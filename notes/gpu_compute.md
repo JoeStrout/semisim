@@ -170,3 +170,13 @@ and solves Newton's linear systems with the same banded LU as `bandSolve`.
   Accelerate's blocked `sgbtrf` is only about 1.5x faster than ours in float32. The next
   speedup has to come from the solver algorithm: strips factored in parallel, or an
   iterative solver with multigrid, which is also the step toward the GPU.
+
+## Parallel strip factorization (December 2026)
+
+The engine's Newton solver now factors in vertical strips, one thread each
+(`plugins/semisim/strips.h`), exactly. Two strips halve the factorization time at no
+extra arithmetic (inverter: 9.7 to 5.6 ms per iteration in float32). More strips need
+middle strips, which cost about 4x per column, and on the M6's mix of core speeds they
+lose: 3 to 6 strips are all slower than 2. So multithreading a direct solver buys about
+2x here. Larger factors have to come from per-core efficiency (a blocked kernel) or from
+an iterative solver, which is also what the GPU needs.

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <thread>
 
 namespace semisim {
 
@@ -47,82 +48,6 @@ void Neutral(double C, double ni, double& n, double& p) {
 		n = ni2 / p;
 	}
 }
-
-//----------------------------------------------------------------------
-// Banded LU, as LAPACK's xgbtrf / xgbtrs.  A(i,j) is at ab[kv + i - j + j*ldab];
-// the top kl rows of the band hold fill-in from row interchanges.
-
-template <typename T>
-void BandLU<T>::Resize(long n_, long kl_, long ku_) {
-	n = n_; kl = kl_; ku = ku_;
-	kv = kl + ku; ldab = 2*kl + ku + 1;
-	ab.assign((size_t)(ldab * n), 0);
-	ipiv.assign((size_t)n, 0);
-}
-
-template <typename T>
-void BandLU<T>::Clear() {
-	std::fill(ab.begin(), ab.end(), T(0));
-}
-
-template <typename T>
-long BandLU<T>::Factor() {
-	long ju = 0;
-	for (long j = 0; j < n; j++) {
-		long km = std::min(kl, n - 1 - j);
-		long jp = 0;
-		T best = std::fabs(ab[kv + j*ldab]);
-		for (long t = 1; t <= km; t++) {
-			T v = std::fabs(ab[kv + t + j*ldab]);
-			if (v > best) { best = v; jp = t; }
-		}
-		ipiv[j] = j + jp;
-		if (best == 0) return j;
-		ju = std::max(ju, std::min(j + ku + jp, n - 1));
-		if (jp != 0) {
-			for (long t = 0; t <= ju - j; t++) {
-				std::swap(ab[kv + jp + j*ldab + t*(ldab - 1)], ab[kv + j*ldab + t*(ldab - 1)]);
-			}
-		}
-		if (km > 0) {
-			T piv = ab[kv + j*ldab];
-			T inv = T(1) / piv;
-			for (long t = 1; t <= km; t++) ab[kv + t + j*ldab] *= inv;
-			const T* l = &ab[kv + j*ldab];
-			for (long c = 1; c <= ju - j; c++) {
-				T* dst = &ab[kv - c + (j + c)*ldab];      // dst[t] = A(j+t, j+c)
-				T a = dst[0];
-				if (a == 0) continue;
-				for (long t = 1; t <= km; t++) dst[t] -= l[t] * a;
-			}
-		}
-	}
-	return -1;
-}
-
-template <typename T>
-void BandLU<T>::Solve(T* b) const {
-	for (long j = 0; j < n - 1; j++) {
-		long lm = std::min(kl, n - 1 - j);
-		long l = ipiv[j];
-		if (l != j) std::swap(b[l], b[j]);
-		T bj = b[j];
-		if (bj == 0) continue;
-		const T* col = &ab[kv + j*ldab];
-		for (long t = 1; t <= lm; t++) b[j + t] -= col[t] * bj;
-	}
-	for (long j = n - 1; j >= 0; j--) {
-		b[j] /= ab[kv + j*ldab];
-		T bj = b[j];
-		if (bj == 0) continue;
-		long i0 = std::max(0L, j - kv);
-		const T* col = &ab[kv + i0 - j + j*ldab];          // col[t] = A(i0 + t, j)
-		for (long i = i0; i < j; i++) b[i] -= col[i - i0] * bj;
-	}
-}
-
-template struct BandLU<double>;
-template struct BandLU<float>;
 
 //----------------------------------------------------------------------
 // Construction
@@ -363,9 +288,13 @@ int Device::Newton(double dt, int maxIter, double tol) {
 	}
 	const int K = (int)fl.size();
 
-	const long band = 3L * Nz + 2;
-	if (lu.n != M || lu.kl != band) lu.Resize(M, band, band);
-	if (params.single && (luf.n != M || luf.kl != band)) luf.Resize(M, band, band);
+	const bool single = params.single;
+	const int P = ThreadsWanted();
+	if (single && sfKey != P) { sf.Setup(Nx, 3*Nz, P); sfKey = P; }
+	if (!single && sdKey != P) { sd.Setup(Nx, 3*Nz, P); sdKey = P; }
+	auto add = [&](long i, long j, double v) {
+		if (single) sf.Add(i, j, (float)v); else sd.Add(i, j, v);
+	};
 
 	// rhs[0] = residual (then the Newton step), rhs[1+k] = column B_k
 	std::vector<std::vector<double>> rhs(K + 1, std::vector<double>(M));
@@ -374,7 +303,7 @@ int Device::Newton(double dt, int maxIter, double tol) {
 
 	for (int it = 1; it <= maxIter; it++) {
 		double t0 = Now();
-		lu.Clear();
+		if (single) sf.Clear(); else sd.Clear();
 		for (auto& v : rhs) std::fill(v.begin(), v.end(), 0.0);
 		for (auto& v : Crow) std::fill(v.begin(), v.end(), 0.0);
 		std::fill(D.begin(), D.end(), 0.0);
@@ -389,15 +318,15 @@ int Device::Newton(double dt, int maxIter, double tol) {
 		for (int c = 0; c < N; c++) {
 			long a = 3L*c;
 			if (!si[c]) {
-				lu.Add(a+1, a+1, 1);
-				lu.Add(a+2, a+2, 1);
-				if (metal[c]) lu.Add(a, a, 1);
+				add(a+1, a+1, 1);
+				add(a+2, a+2, 1);
+				if (metal[c]) add(a, a, 1);
 				continue;
 			}
 			double hv = vol[c], nc = n[c], pc = p[c];
 			R[a] += (pc - nc + doping[c]) * hv;
-			lu.Add(a, a+1, -hv);
-			lu.Add(a, a+2, hv);
+			add(a, a+1, -hv);
+			add(a, a+2, hv);
 			double Dn = tau * (nc + pc + 2*ni);
 			double U = (nc*pc - ni2) / Dn;
 			double dUdn = hv * (pc - tau*U) / Dn, dUdp = hv * (nc - tau*U) / Dn;
@@ -408,10 +337,10 @@ int Device::Newton(double dt, int maxIter, double tol) {
 				R[a+2] += hv * (pc - pOld[c]) / dt;
 				tn = hv / dt;
 			}
-			lu.Add(a+1, a+1, dUdn + tn);
-			lu.Add(a+1, a+2, dUdp);
-			lu.Add(a+2, a+1, dUdn);
-			lu.Add(a+2, a+2, dUdp + tn);
+			add(a+1, a+1, dUdn + tn);
+			add(a+1, a+2, dUdp);
+			add(a+2, a+1, dUdn);
+			add(a+2, a+2, dUdp + tn);
 		}
 
 		// face terms
@@ -424,11 +353,11 @@ int Device::Newton(double dt, int maxIter, double tol) {
 			if (cb >= 0) {
 				u = phi[cb] - phi[ca];
 				R[a] += t*u; R[b] -= t*u;
-				lu.Add(a, a, -t); lu.Add(a, b, t); lu.Add(b, b, -t); lu.Add(b, a, t);
+				add(a, a, -t); add(a, b, t); add(b, b, -t); add(b, a, t);
 			} else {
 				u = bphi[f] - phi[ca];
 				R[a] += t*u;
-				lu.Add(a, a, -t);
+				add(a, a, -t);
 				k = kOf[F.node];
 				if (k >= 0) {
 					rhs[1+k][a] += t;
@@ -449,10 +378,10 @@ int Device::Newton(double dt, int maxIter, double tol) {
 			double Fp = cp * (p[ca]*Bp - pB*Bm);
 			double Fp_pA = cp*Bp, Fp_pB = -cp*Bm, Fp_u = cp * (p[ca]*dBp + pB*dBm);
 			R[a+1] += Fn; R[a+2] += Fp;
-			lu.Add(a+1, a+1, Fn_nA);
-			lu.Add(a+1, a, -Fn_u);
-			lu.Add(a+2, a+2, Fp_pA);
-			lu.Add(a+2, a, -Fp_u);
+			add(a+1, a+1, Fn_nA);
+			add(a+1, a, -Fn_u);
+			add(a+2, a+2, Fp_pA);
+			add(a+2, a, -Fp_u);
 			if (k >= 0) {
 				rhs[1+k][a+1] += Fn_u;
 				rhs[1+k][a+2] += Fp_u;
@@ -464,39 +393,45 @@ int Device::Newton(double dt, int maxIter, double tol) {
 				D[k*K + k] += w * (Fn_u - Fp_u);
 			}
 			if (cb < 0) continue;
-			lu.Add(a+1, b+1, Fn_nB);
-			lu.Add(a+1, b, Fn_u);
-			lu.Add(a+2, b+2, Fp_pB);
-			lu.Add(a+2, b, Fp_u);
+			add(a+1, b+1, Fn_nB);
+			add(a+1, b, Fn_u);
+			add(a+2, b+2, Fp_pB);
+			add(a+2, b, Fp_u);
 			R[b+1] -= Fn; R[b+2] -= Fp;
-			lu.Add(b+1, b+1, -Fn_nB);
-			lu.Add(b+1, b, -Fn_u);
-			lu.Add(b+1, a+1, -Fn_nA);
-			lu.Add(b+1, a, Fn_u);
-			lu.Add(b+2, b+2, -Fp_pB);
-			lu.Add(b+2, b, -Fp_u);
-			lu.Add(b+2, a+2, -Fp_pA);
-			lu.Add(b+2, a, Fp_u);
+			add(b+1, b+1, -Fn_nB);
+			add(b+1, b, -Fn_u);
+			add(b+1, a+1, -Fn_nA);
+			add(b+1, a, Fn_u);
+			add(b+2, b+2, -Fp_pB);
+			add(b+2, b, -Fp_u);
+			add(b+2, a+2, -Fp_pA);
+			add(b+2, a, Fp_u);
 		}
 		for (long r = 0; r < M; r++) R[r] = -R[r];
 
 		// Solve [A B; C D] [dx; dv] = -[R; G] by block elimination.
 		double t1 = Now();
 		tAssemble += t1 - t0;
-		if (params.single) {
-			for (size_t i = 0; i < lu.ab.size(); i++) luf.ab[i] = (float)lu.ab[i];
-			if (luf.Factor() >= 0) { message = "Newton: singular matrix"; return 0; }
+		if (single) {
+			if (sf.Factor() >= 0) { message = "Newton: singular matrix"; return 0; }
 			t0 = Now(); tFactor += t0 - t1;
-			rhsf.resize(M);
-			for (auto& v : rhs) {
-				for (long i = 0; i < M; i++) rhsf[i] = (float)v[i];
-				luf.Solve(rhsf.data());
-				for (long i = 0; i < M; i++) v[i] = rhsf[i];
+			rhsf.resize(rhs.size());
+			std::vector<float*> ptrs;
+			for (size_t q = 0; q < rhs.size(); q++) {
+				rhsf[q].resize(M);
+				for (long i = 0; i < M; i++) rhsf[q][i] = (float)rhs[q][i];
+				ptrs.push_back(rhsf[q].data());
+			}
+			sf.Solve(ptrs);
+			for (size_t q = 0; q < rhs.size(); q++) {
+				for (long i = 0; i < M; i++) rhs[q][i] = rhsf[q][i];
 			}
 		} else {
-			if (lu.Factor() >= 0) { message = "Newton: singular matrix"; return 0; }
+			if (sd.Factor() >= 0) { message = "Newton: singular matrix"; return 0; }
 			t0 = Now(); tFactor += t0 - t1;
-			for (auto& v : rhs) lu.Solve(v.data());
+			std::vector<double*> ptrs;
+			for (auto& v : rhs) ptrs.push_back(v.data());
+			sd.Solve(ptrs);
 		}
 		tSolve += Now() - t0;
 		std::vector<double>& d = rhs[0];
@@ -567,6 +502,18 @@ int Device::Newton(double dt, int maxIter, double tol) {
 		if (maxPhi < tol && maxRel < tol) return it;
 	}
 	return 0;
+}
+
+// Strips for the Newton solver: params.threads, else 2 (small systems: 1).
+// Two strips, each eliminated toward the one separator between them, do no
+// more arithmetic than one, and halve the factorization time.  More strips
+// add middle strips, which cost about 4x per column, so they only pay with
+// several equally fast cores; on an M6 (2 fast cores and 4 slower ones) 3 to 6
+// strips are all slower than 2.
+int Device::ThreadsWanted() const {
+	if (params.threads > 0) return params.threads;
+	if (3L * N < 3000) return 1;
+	return std::thread::hardware_concurrency() >= 2 ? 2 : 1;
 }
 
 //----------------------------------------------------------------------

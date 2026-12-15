@@ -15,15 +15,17 @@
 //  banded with half-bandwidth about 3*Nz.  Floating-node voltages are extra
 //  unknowns, eliminated around the banded part with a Schur complement.
 //
-//  Precision: state and residuals are double.  Linear solves are double, or
-//  float with Params::single (the open float32 question; see
-//  notes/gpu_compute.md).
+//  The Newton systems are solved by exact LU in vertical strips on separate
+//  threads (strips.h).  Precision: state and residuals are double; linear
+//  solves are double, or float with Params::single (see notes/gpu_compute.md).
 //
 
 #pragma once
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "band.h"
+#include "strips.h"
 
 namespace semisim {
 
@@ -38,6 +40,7 @@ struct Params {
 	double mup = 0.35;     // hole mobility
 	double tau = 1000;     // SRH lifetime
 	bool single = false;   // float32 linear solves
+	int threads = 0;       // strips factored in parallel (0: automatic)
 };
 
 // An electrode: all metal with one name, plus unnamed conductors ("metalK").
@@ -54,19 +57,6 @@ double Bern(double x);
 double BernD(double x);
 // Neutral equilibrium densities for net doping C.
 void Neutral(double C, double ni, double& n, double& p);
-
-// Banded LU with partial pivoting (LAPACK band storage), in float or double.
-template <typename T>
-struct BandLU {
-	long n = 0, kl = 0, ku = 0, ldab = 0, kv = 0;
-	std::vector<T> ab;
-	std::vector<long> ipiv;
-	void Resize(long n, long kl, long ku);
-	void Clear();
-	inline void Add(long i, long j, T v) { ab[kv + i - j + j*ldab] += v; }
-	long Factor();                     // -1 on success, else the zero-pivot column
-	void Solve(T* b) const;            // in place
-};
 
 class Device {
 public:
@@ -152,10 +142,15 @@ private:
 	void SaveOld();
 	int SolveEquilibrium(int maxIter = 100, double tol = 1e-11);
 
-	// work space, reused between iterations
-	BandLU<double> lu;
-	BandLU<float> luf;
-	std::vector<float> rhsf;
+	// Newton's linear solvers (double and float), set up for a strip count
+	StripSolver<double> sd;
+	StripSolver<float> sf;
+	int sdKey = -1, sfKey = -1;
+	std::vector<std::vector<float>> rhsf;
+public:
+	// Strips the Newton solver uses at present (after the first solve).
+	int StripCount() const { return params.single ? sf.StripCount() : sd.StripCount(); }
+	int ThreadsWanted() const;
 };
 
 } // namespace semisim

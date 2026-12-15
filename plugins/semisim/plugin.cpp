@@ -145,6 +145,7 @@ void FillDevice(ValueDict& m) {
 			params.mup = DictNumber(d, "mup", params.mup).DoubleValue();
 			params.tau = DictNumber(d, "tau", params.tau).DoubleValue();
 			params.single = DictNumber(d, "single", 0).DoubleValue() != 0;
+			params.threads = (int)DictNumber(d, "threads", 0).DoubleValue();
 		}
 		semisim::Device* dev = new semisim::Device(hx, hz, params);
 		ValueList ml = vm.GetList(), nl = vn.GetList();
@@ -172,7 +173,7 @@ void FillDevice(ValueDict& m) {
 	m.SetValue("create", WithNote(f,
 		"Make a device: column widths hx, row heights hz, and per cell (c = ix*Nz + iz) a material "
 		"(\"si\", \"ox\", \"vac\" or \"metal\"), net doping, node name (metal; null for none) and "
-		"work-function offset; params is an optional map of ni, mun, mup, tau, single.  Labels the metal "
+		"work-function offset; params is an optional map of ni, mun, mup, tau, single, threads.  Labels the metal "
 		"into nodes and solves equilibrium; returns the device"));
 
 	f = Intrinsic::Create("");
@@ -317,12 +318,14 @@ void FillDevice(ValueDict& m) {
 		d.SetValue("tAssemble", Value(dev->tAssemble));
 		d.SetValue("tFactor", Value(dev->tFactor));
 		d.SetValue("tSolve", Value(dev->tSolve));
+		d.SetValue("strips", Value((double)dev->StripCount()));
 		return IntrinsicResult(DynamicMap(d));
 	});
 	m.SetValue("status", WithNote(f,
 		"Return a map of time, lastDt (null after a DC solve), newtonTotal (iterations in the last "
 		"DC solve), lastIterations, message (the last warning), and tAssemble, tFactor and tSolve "
-		"(cumulative seconds in Newton assembly, factorization and solves)"));
+		"(cumulative seconds in Newton assembly, factorization and solves), and strips (strips "
+		"the Newton solver factors in parallel)"));
 
 	f = Intrinsic::Create("");
 	f.AddParam("dev");
@@ -351,6 +354,18 @@ void FillDevice(ValueDict& m) {
 	});
 	m.SetValue("setSingle", WithNote(f,
 		"Do the device's Newton linear solves in float32 (1) or float64 (0)"));
+
+	f = Intrinsic::Create("");
+	f.AddParam("dev");
+	f.AddParam("threads", Value(0));
+	f.set_Code(INTRINSIC_LAMBDA {
+		DEVICE_ARG("setThreads")
+		dev->params.threads = (int)context.GetVar("threads").DoubleValue();
+		return IntrinsicResult::Null;
+	});
+	m.SetValue("setThreads", WithNote(f,
+		"Factor the device's Newton systems in this many strips, one thread each (0: automatic; "
+		"1: plain band LU)"));
 }
 
 void Fill(ValueDict& m) {
