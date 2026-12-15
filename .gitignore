@@ -1,0 +1,44 @@
+# --- Engine sources copied from ../raylib-miniscript by update-engine.sh ---
+# (Edit upstream, not here.  engine-source.txt records the upstream commit.)
+/CMakeLists.txt
+/LICENSE-raylib-miniscript
+/cmake/
+/src/
+/tests/
+/web/
+/raylib/
+/scripts/build-desktop.sh
+/scripts/build-web.sh
+/scripts/build-cross.sh
+/scripts/package-web.sh
+/scripts/make-linux-sysroot.sh
+/plugins/README.md
+# Our own plugins (plugins/semisim/ and any others) are NOT ignored.
+
+# Symlinks to sibling checkouts and build products
+/MiniScript2
+/emsdk
+/raylib-miniscript
+
+# Build outputs
+build/
+dist/
+*.o
+*.a
+compile_commands.json
+.cache/
+
+# Profiler output (--profile <name>)
+*.folded
+*.speedscope.json
+*profile.txt
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# Claude Code local settings
+.claude/settings.local.json
