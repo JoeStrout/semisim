@@ -149,3 +149,24 @@ So float32 will need help: row and column scaling of the Jacobian at least, and
 probably better-scaled unknowns (quasi-Fermi potentials or log densities instead
 of raw n and p), plus float64 (or compensated) residuals. Settle this in the
 prototype before writing GPU kernels.
+
+## The C++ reference engine, and float32 again (December 2026)
+
+The reference engine now exists (`plugins/semisim/engine.cpp`, a port of
+`proto2d/semi2d.ms`; see `plugins/semisim/README.md`). It is single-threaded so far,
+and solves Newton's linear systems with the same banded LU as `bandSolve`.
+
+- **float32 works in 2D.** With state and residuals in float64 and only the
+  factorization and solves in float32, every 2D test passes, including DC Newton in
+  strong inversion (MOSFET at Vg = 20, Vd = 30 VT) and the floating-node inverter.
+  The results agree with the float64 script engine to about 1e-13, with identical Newton
+  iteration counts. Each float32 step acts as a step of iterative refinement, and
+  Newton's own iteration absorbs the error. The 1D failure above is not reproduced by the
+  1D test suite either (its DC solves start with Gummel). So float32 linear solves are
+  the engine's default. Float32 *state* and residuals remain untested; they are what a
+  GPU backend would need.
+- **The linear solve is the cost.** Assembly is about 2% of a Newton iteration; banded
+  LU factorization is nearly all the rest, and grows as unknowns x (3 x rows)^2.
+  Accelerate's blocked `sgbtrf` is only about 1.5x faster than ours in float32. The next
+  speedup has to come from the solver algorithm: strips factored in parallel, or an
+  iterative solver with multigrid, which is also the step toward the GPU.

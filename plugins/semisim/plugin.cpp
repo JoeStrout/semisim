@@ -1,21 +1,30 @@
 //
 //  plugins/semisim/plugin.cpp
 //
-//  Native helpers for the semiconductor simulator.  For now, one function:
+//  MiniScript bindings for the semiconductor simulator: the C++ reference
+//  engine (engine.h), as a device handle, and a general banded solver.
+//
+//      dev = semisim.create(hx, hz, mat, doping, names, workFn, params)
+//      semisim.solveDC dev, {"gate": 10}       semisim.step dev, dt
+//      semisim.current(dev, "drain")           semisim.fields(dev).phi
+//      (see Fill below, or `info semisim.create` and friends, for the rest;
+//      proto2d/semi2d.ms wraps all this in its Device interface)
 //
 //      x = semisim.bandSolve(rows, cols, vals, rhs, single=0)
 //
 //  Solves A x = rhs for a sparse banded matrix A given as triplets: A[rows[k],
 //  cols[k]] += vals[k] (duplicates are summed, so assembly code can just add
 //  contributions).  rhs may also be a list of right-hand sides (lists of equal
-//  length); they share one factorization, and x is then a list of solutions.  The band widths are found from the triplets.  Banded LU with
-//  partial pivoting, as LAPACK's dgbtrf/dgbtrs.  With single=1 the factorization
+//  length); they share one factorization, and x is then a list of solutions.
+//  The band widths are found from the triplets.  Banded LU with partial
+//  pivoting (semisim::BandLU, as LAPACK's dgbtrf/dgbtrs).  With single=1 the factorization
 //  and solve run in float32, to test whether float32 is adequate; otherwise in
 //  float64.  Returns the solution as a list, or an error value.
 //
 
 #include "Plugin.h"
 #include "macros.h"
+#include "engine.h"
 #include <vector>
 #include <cmath>
 #include <algorithm>
@@ -24,82 +33,16 @@ using namespace MiniScript;
 
 namespace {
 
-// Banded LU with partial pivoting, in LAPACK band storage: A(i,j) is at
-// ab[(kv + i - j) + j*ldab], with kv = kl + ku and ldab = 2*kl + ku + 1 (the top
-// kl rows hold fill-in from row interchanges).  Returns -1 on success, or the
-// column at which a zero pivot was found.
-template <typename T>
-long BandFactor(long n, long kl, long ku, std::vector<T>& ab, std::vector<long>& ipiv) {
-	const long kv = ku + kl, ldab = 2*kl + ku + 1;
-	long ju = 0;
-	for (long j = 0; j < n; j++) {
-		long km = std::min(kl, n - 1 - j);
-		// pivot: largest magnitude in column j, rows j..j+km
-		long jp = 0;
-		T best = std::fabs(ab[kv + j*ldab]);
-		for (long t = 1; t <= km; t++) {
-			T v = std::fabs(ab[kv + t + j*ldab]);
-			if (v > best) { best = v; jp = t; }
-		}
-		ipiv[j] = j + jp;
-		if (best == 0) return j;
-		ju = std::max(ju, std::min(j + ku + jp, n - 1));
-		if (jp != 0) {
-			// swap rows j and j+jp across columns j..ju (stride ldab-1 walks a row)
-			for (long t = 0; t <= ju - j; t++) {
-				std::swap(ab[kv + jp + j*ldab + t*(ldab - 1)], ab[kv + j*ldab + t*(ldab - 1)]);
-			}
-		}
-		if (km > 0) {
-			T piv = ab[kv + j*ldab];
-			for (long t = 1; t <= km; t++) ab[kv + t + j*ldab] /= piv;
-			for (long c = 1; c <= ju - j; c++) {
-				long col = j + c;
-				T a = ab[kv - c + col*ldab];          // A(j, col)
-				if (a == 0) continue;
-				T* dst = &ab[kv - c + col*ldab];      // A(j+t, col) = dst[t]
-				const T* l = &ab[kv + j*ldab];        // L(j+t, j)   = l[t]
-				for (long t = 1; t <= km; t++) dst[t] -= l[t] * a;
-			}
-		}
-	}
-	return -1;
-}
-
-template <typename T>
-void BandSolveFactored(long n, long kl, long ku, const std::vector<T>& ab,
-                       const std::vector<long>& ipiv, std::vector<T>& b) {
-	const long kv = ku + kl, ldab = 2*kl + ku + 1;
-	// forward: L (unit lower, with interchanges)
-	for (long j = 0; j < n - 1; j++) {
-		long lm = std::min(kl, n - 1 - j);
-		long l = ipiv[j];
-		if (l != j) std::swap(b[l], b[j]);
-		T bj = b[j];
-		if (bj == 0) continue;
-		for (long t = 1; t <= lm; t++) b[j + t] -= ab[kv + t + j*ldab] * bj;
-	}
-	// backward: U (upper, bandwidth kv)
-	for (long j = n - 1; j >= 0; j--) {
-		b[j] /= ab[kv + j*ldab];
-		T bj = b[j];
-		if (bj == 0) continue;
-		for (long i = std::max(0L, j - kv); i < j; i++) b[i] -= ab[kv + i - j + j*ldab] * bj;
-	}
-}
-
 template <typename T>
 Value Solve(long n, long kl, long ku, const ValueList& rows, const ValueList& cols,
             const ValueList& vals, const std::vector<ValueList>& rhsList, bool multi) {
-	const long kv = ku + kl, ldab = 2*kl + ku + 1;
-	std::vector<T> ab((size_t)(ldab * n), 0);
+	semisim::BandLU<T> lu;
+	lu.Resize(n, kl, ku);
 	long m = rows.Count();
 	for (long k = 0; k < m; k++) {
-		long i = (long)rows[k].DoubleValue(), j = (long)cols[k].DoubleValue();
-		ab[kv + i - j + j*ldab] += (T)vals[k].DoubleValue();
+		lu.Add((long)rows[k].DoubleValue(), (long)cols[k].DoubleValue(), (T)vals[k].DoubleValue());
 	}
-	std::vector<long> ipiv((size_t)n);
-	long bad = BandFactor<T>(n, kl, ku, ab, ipiv);
+	long bad = lu.Factor();
 	if (bad >= 0) {
 		return ErrorTypes::RuntimeError(String("semisim.bandSolve: matrix is singular (zero pivot at row ")
 			+ String::Format((int)bad) + ")");
@@ -108,7 +51,7 @@ Value Solve(long n, long kl, long ku, const ValueList& rows, const ValueList& co
 	std::vector<T> b((size_t)n);
 	for (const ValueList& rhs : rhsList) {
 		for (long i = 0; i < n; i++) b[i] = (T)rhs[i].DoubleValue();
-		BandSolveFactored<T>(n, kl, ku, ab, ipiv, b);
+		lu.Solve(b.data());
 		ValueList out;
 		for (long i = 0; i < n; i++) out.Add(Value((double)b[i]));
 		if (!multi) return DynamicList(out);
@@ -119,6 +62,295 @@ Value Solve(long n, long kl, long ku, const ValueList& rows, const ValueList& co
 
 bool IsNumberList(Value v) {
 	return v.Type() == ValueType::List;
+}
+
+
+//----------------------------------------------------------------------
+// Device handles
+
+void FreeDevice(void* p) {
+	delete (semisim::Device*)p;
+}
+
+semisim::Device* DeviceOf(Value v) {
+	if (!v.IsHandle()) return nullptr;
+	if (GCManager::GetHandle(v).Callback != &FreeDevice) return nullptr;
+	return (semisim::Device*)v.HandlePtr();
+}
+
+#define DEVICE_ARG(fn) \
+	semisim::Device* dev = DeviceOf(context.GetVar("dev")); \
+	if (dev == nullptr) return IntrinsicResult(ErrorTypes::RuntimeError("semisim." fn ": dev must be a device from semisim.create"));
+
+#define NODE_ARG(fn) \
+	int node = dev->FindNode(std::string(context.GetVar("name").ToString().c_str())); \
+	if (node < 0) return IntrinsicResult(ErrorTypes::RuntimeError(String("semisim." fn ": no node named ") + context.GetVar("name").ToString()));
+
+bool ReadNumbers(Value v, std::vector<double>& out, long n = -1) {
+	if (v.Type() != ValueType::List) return false;
+	ValueList l = v.GetList();
+	if (n >= 0 && l.Count() != n) return false;
+	out.resize((size_t)l.Count());
+	for (long i = 0; i < l.Count(); i++) {
+		if (l[i].Type() != ValueType::Number) return false;
+		out[i] = l[i].DoubleValue();
+	}
+	return true;
+}
+
+Value NumberList(const std::vector<double>& v) {
+	ValueList out;
+	for (double x : v) out.Add(Value(x));
+	return DynamicList(out);
+}
+
+Value DictNumber(ValueDict& d, const char* key, double dflt) {
+	Value v = d.Lookup(Value(String(key)), Value::Null);
+	return v.Type() == ValueType::Number ? v : Value(dflt);
+}
+
+void FillDevice(ValueDict& m) {
+	Intrinsic f;
+
+	f = Intrinsic::Create("");
+	f.AddParam("hx");
+	f.AddParam("hz");
+	f.AddParam("mat");
+	f.AddParam("doping");
+	f.AddParam("names");
+	f.AddParam("workFn");
+	f.AddParam("params", Value::Null);
+	f.set_Code(INTRINSIC_LAMBDA {
+		std::vector<double> hx, hz, doping, wf;
+		if (!ReadNumbers(context.GetVar("hx"), hx) || hx.empty())
+			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.create: hx must be a list of column widths"));
+		if (!ReadNumbers(context.GetVar("hz"), hz) || hz.empty())
+			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.create: hz must be a list of row heights"));
+		long N = (long)(hx.size() * hz.size());
+		if (!ReadNumbers(context.GetVar("doping"), doping, N))
+			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.create: doping must be a list of numbers, one per cell"));
+		if (!ReadNumbers(context.GetVar("workFn"), wf, N))
+			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.create: workFn must be a list of numbers, one per cell"));
+		Value vm = context.GetVar("mat"), vn = context.GetVar("names");
+		if (vm.Type() != ValueType::List || vm.GetList().Count() != N)
+			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.create: mat must be a list of material names, one per cell"));
+		if (vn.Type() != ValueType::List || vn.GetList().Count() != N)
+			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.create: names must be a list (node name or null), one per cell"));
+		semisim::Params params;
+		Value vp = context.GetVar("params");
+		if (vp.Type() == ValueType::Map) {
+			ValueDict d = vp.GetDict();
+			params.ni = DictNumber(d, "ni", params.ni).DoubleValue();
+			params.mun = DictNumber(d, "mun", params.mun).DoubleValue();
+			params.mup = DictNumber(d, "mup", params.mup).DoubleValue();
+			params.tau = DictNumber(d, "tau", params.tau).DoubleValue();
+			params.single = DictNumber(d, "single", 0).DoubleValue() != 0;
+		}
+		semisim::Device* dev = new semisim::Device(hx, hz, params);
+		ValueList ml = vm.GetList(), nl = vn.GetList();
+		for (long c = 0; c < N; c++) {
+			std::string mname = ml[c].ToString().c_str();
+			if (mname == "si") dev->mat[c] = semisim::Material::Silicon;
+			else if (mname == "ox") dev->mat[c] = semisim::Material::Oxide;
+			else if (mname == "vac") dev->mat[c] = semisim::Material::Vacuum;
+			else if (mname == "metal") dev->mat[c] = semisim::Material::Metal;
+			else {
+				delete dev;
+				return IntrinsicResult(ErrorTypes::RuntimeError(String("semisim.create: unknown material ") + ml[c].ToString()));
+			}
+			dev->doping[c] = doping[c];
+			dev->workFn[c] = wf[c];
+			if (!nl[c].IsNull()) dev->cellName[c] = nl[c].ToString().c_str();
+		}
+		std::string err;
+		if (!dev->Build(err)) {
+			delete dev;
+			return IntrinsicResult(ErrorTypes::RuntimeError(String("semisim.create: ") + String(err.c_str())));
+		}
+		return IntrinsicResult(Value::NewHandle(dev, &FreeDevice));
+	});
+	m.SetValue("create", WithNote(f,
+		"Make a device: column widths hx, row heights hz, and per cell (c = ix*Nz + iz) a material "
+		"(\"si\", \"ox\", \"vac\" or \"metal\"), net doping, node name (metal; null for none) and "
+		"work-function offset; params is an optional map of ni, mun, mup, tau, single.  Labels the metal "
+		"into nodes and solves equilibrium; returns the device"));
+
+	f = Intrinsic::Create("");
+	f.AddParam("dev");
+	f.set_Code(INTRINSIC_LAMBDA {
+		DEVICE_ARG("nodes")
+		ValueList out;
+		for (const semisim::Node& nd : dev->nodes) {
+			ValueDict d;
+			d.SetValue("name", String(nd.name.c_str()));
+			d.SetValue("v", Value(nd.v));
+			d.SetValue("floating", Value::Truth(nd.floating));
+			d.SetValue("q0", Value(nd.q0));
+			d.SetValue("ohmic", Value::Truth(nd.ohmic));
+			out.Add(DynamicMap(d));
+		}
+		return IntrinsicResult(DynamicList(out));
+	});
+	m.SetValue("nodes", WithNote(f,
+		"Return a list of the device's nodes, as maps of name, v, floating, q0 and ohmic"));
+
+	f = Intrinsic::Create("");
+	f.AddParam("dev");
+	f.set_Code(INTRINSIC_LAMBDA {
+		DEVICE_ARG("pieces")
+		ValueList out;
+		for (const auto& piece : dev->pieces) {
+			ValueList cells;
+			for (int c : piece) cells.Add(Value((double)c));
+			out.Add(DynamicList(cells));
+		}
+		return IntrinsicResult(DynamicList(out));
+	});
+	m.SetValue("pieces", WithNote(f,
+		"Return the device's conductors: a list of lists of metal cell indexes"));
+
+	f = Intrinsic::Create("");
+	f.AddParam("dev");
+	f.AddParam("name");
+	f.AddParam("v", Value::Null);
+	f.AddParam("floating", Value::Null);
+	f.AddParam("charge", Value::Null);
+	f.set_Code(INTRINSIC_LAMBDA {
+		DEVICE_ARG("setNode")
+		NODE_ARG("setNode")
+		Value v = context.GetVar("v"), fl = context.GetVar("floating"), q = context.GetVar("charge");
+		if (!v.IsNull()) dev->SetVoltage(node, v.DoubleValue());
+		if (!fl.IsNull()) {
+			if (fl.BoolValue()) dev->SetFloating(node, q.IsNull() ? dev->NodeCharge(node) : q.DoubleValue());
+			else dev->SetDriven(node);
+		} else if (!q.IsNull()) {
+			dev->nodes[node].q0 = q.DoubleValue();
+		}
+		return IntrinsicResult::Null;
+	});
+	m.SetValue("setNode", WithNote(f,
+		"Change a node: set its voltage v, make it floating (1) or driven (0), and set the charge a "
+		"floating node keeps (default: its present charge).  Null arguments leave things unchanged"));
+
+	f = Intrinsic::Create("");
+	f.AddParam("dev");
+	f.AddParam("biases", Value::Null);
+	f.AddParam("maxStep", Value(4));
+	f.set_Code(INTRINSIC_LAMBDA {
+		DEVICE_ARG("solveDC")
+		std::vector<int> which;
+		std::vector<double> volts;
+		Value vb = context.GetVar("biases");
+		if (vb.Type() == ValueType::Map) {
+			ValueDict d = vb.GetDict();
+			for (Value key : d.Keys()) {
+				int k = dev->FindNode(std::string(key.ToString().c_str()));
+				if (k < 0) return IntrinsicResult(ErrorTypes::RuntimeError(String("semisim.solveDC: no node named ") + key.ToString()));
+				which.push_back(k);
+				volts.push_back(d.Lookup(key, Value::Null).DoubleValue());
+			}
+		}
+		bool ok = dev->SolveDC(which, volts, context.GetVar("maxStep").DoubleValue());
+		return IntrinsicResult(Value::Truth(ok));
+	});
+	m.SetValue("solveDC", WithNote(f,
+		"Steady state with driven nodes at new voltages (a map of name: V; others unchanged), by "
+		"continuation from the present state.  Returns 1, or 0 on failure (see semisim.status)"));
+
+	f = Intrinsic::Create("");
+	f.AddParam("dev");
+	f.AddParam("dt");
+	f.set_Code(INTRINSIC_LAMBDA {
+		DEVICE_ARG("step")
+		return IntrinsicResult(Value::Truth(dev->Step(context.GetVar("dt").DoubleValue())));
+	});
+	m.SetValue("step", WithNote(f,
+		"One backward-Euler time step of length dt to the present node voltages (split in halves "
+		"if Newton fails).  Returns 1, or 0 on failure"));
+
+	f = Intrinsic::Create("");
+	f.AddParam("dev");
+	f.AddParam("name");
+	f.AddParam("conductionOnly", Value(0));
+	f.set_Code(INTRINSIC_LAMBDA {
+		DEVICE_ARG("current")
+		NODE_ARG("current")
+		return IntrinsicResult(Value(dev->TerminalCurrent(node, context.GetVar("conductionOnly").BoolValue())));
+	});
+	m.SetValue("current", WithNote(f,
+		"Conventional current from a node into the device: conduction plus, after a time step, "
+		"displacement current (conductionOnly=1 leaves that out)"));
+
+	f = Intrinsic::Create("");
+	f.AddParam("dev");
+	f.AddParam("name");
+	f.set_Code(INTRINSIC_LAMBDA {
+		DEVICE_ARG("charge")
+		NODE_ARG("charge")
+		return IntrinsicResult(Value(dev->NodeCharge(node)));
+	});
+	m.SetValue("charge", WithNote(f, "Charge on a node's metal"));
+
+	f = Intrinsic::Create("");
+	f.AddParam("dev");
+	f.set_Code(INTRINSIC_LAMBDA {
+		DEVICE_ARG("fields")
+		ValueDict d;
+		d.SetValue("phi", NumberList(dev->phi));
+		d.SetValue("n", NumberList(dev->n));
+		d.SetValue("p", NumberList(dev->p));
+		return IntrinsicResult(DynamicMap(d));
+	});
+	m.SetValue("fields", WithNote(f,
+		"Return the present potential and carrier densities, as a map of lists phi, n and p (one entry per cell)"));
+
+	f = Intrinsic::Create("");
+	f.AddParam("dev");
+	f.set_Code(INTRINSIC_LAMBDA {
+		DEVICE_ARG("status")
+		ValueDict d;
+		d.SetValue("time", Value(dev->time));
+		d.SetValue("lastDt", dev->lastDt > 0 ? Value(dev->lastDt) : Value::Null);
+		d.SetValue("newtonTotal", Value((double)dev->newtonTotal));
+		d.SetValue("lastIterations", Value((double)dev->lastIterations));
+		d.SetValue("message", String(dev->message.c_str()));
+		d.SetValue("tAssemble", Value(dev->tAssemble));
+		d.SetValue("tFactor", Value(dev->tFactor));
+		d.SetValue("tSolve", Value(dev->tSolve));
+		return IntrinsicResult(DynamicMap(d));
+	});
+	m.SetValue("status", WithNote(f,
+		"Return a map of time, lastDt (null after a DC solve), newtonTotal (iterations in the last "
+		"DC solve), lastIterations, message (the last warning), and tAssemble, tFactor and tSolve "
+		"(cumulative seconds in Newton assembly, factorization and solves)"));
+
+	f = Intrinsic::Create("");
+	f.AddParam("dev");
+	f.AddParam("carrier", Value(String("both")));
+	f.set_Code(INTRINSIC_LAMBDA {
+		DEVICE_ARG("currentDensity")
+		std::string carrier = context.GetVar("carrier").ToString().c_str();
+		std::vector<double> jx, jz;
+		dev->CurrentDensity(carrier == "n" ? 'n' : carrier == "p" ? 'p' : 'b', jx, jz);
+		ValueList out;
+		out.Add(NumberList(jx));
+		out.Add(NumberList(jz));
+		return IntrinsicResult(DynamicList(out));
+	});
+	m.SetValue("currentDensity", WithNote(f,
+		"Conventional current density per cell, averaged from its faces, as [Jx, Jz]; carrier is "
+		"\"n\", \"p\" or \"both\""));
+
+	f = Intrinsic::Create("");
+	f.AddParam("dev");
+	f.AddParam("single");
+	f.set_Code(INTRINSIC_LAMBDA {
+		DEVICE_ARG("setSingle")
+		dev->params.single = context.GetVar("single").BoolValue();
+		return IntrinsicResult::Null;
+	});
+	m.SetValue("setSingle", WithNote(f,
+		"Do the device's Newton linear solves in float32 (1) or float64 (0)"));
 }
 
 void Fill(ValueDict& m) {
@@ -185,6 +417,8 @@ void Fill(ValueDict& m) {
 		"Solve A x = rhs for a sparse banded A given as triplets (A[rows[k], cols[k]] += vals[k]); "
 		"returns x as a list.  rhs may be a list of right-hand sides, which share one factorization; "
 		"x is then a list of solutions.  single=1 computes in float32 instead of float64"));
+
+	FillDevice(m);
 }
 
 bool Init() {

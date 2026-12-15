@@ -1,9 +1,21 @@
 # 2D prototype
 
 A vertical slice (cross-section) of the engine in `../notes/semiconductor_simulation_design.md`,
-used to validate milestones 5 (NMOS / PMOS) and 6 (CMOS inverter). Same physics, scaled units and parameters as the
-1D prototype, which it imports (`../proto1d/semi1d.ms`). It needs the `semisim` plugin, so run
-it with the engine built in this project (`../raylib-miniscript`).
+used to validate milestones 5 (NMOS / PMOS) and 6 (CMOS inverter). Same physics, scaled
+units and parameters as the 1D prototype, which it imports (`../proto1d/semi1d.ms`). It
+needs the `semisim` plugin, so run it with the engine built in this project
+(`../raylib-miniscript`).
+
+Two engines sit behind one `Device` interface. Geometry is painted in script either way;
+`build` then hands it to the **native** engine (the C++ reference engine in
+`../plugins/semisim/`, the default) or keeps it in the **script** engine (`semi2d.ms`
+itself, all float64: the test oracle). Set `semi2d.engine` before building, or pass
+switches to any script that imports `semi2d`:
+
+- `--script`: use the script engine.
+- `--double`: float64 linear solves in the native engine (default float32; state and
+  residuals are float64 either way).
+- `--single`: float32 linear solves in the script engine.
 
 - `semi2d.ms`: the solver. Grid with per-column widths and per-row heights (thin oxide,
   fine surface rows, coarse bulk); materials painted as rectangles; insulating outer
@@ -18,8 +30,12 @@ it with the engine built in this project (`../raylib-miniscript`).
   eliminated with a Schur complement (bandSolve with several right-hand sides). DC bias
   continuation with step halving; backward-Euler transients with step rejection.
   Builders: `makeMOSFET`, `makeInverter`, `makeResistor`, `makeCapacitorStack`.
-- `tests2d.ms`: resistor and MOSFET validation (`../raylib-miniscript tests2d.ms`, about 22 s).
-- `tests_cmos.ms`: floating plates and the CMOS inverter (about 90 s).
+- `tests2d.ms`: resistor and MOSFET validation (`../raylib-miniscript tests2d.ms`; 2.4 s
+  native, 22 s script).
+- `tests_cmos.ms`: floating plates and the CMOS inverter (11 s native, 90 s script).
+- `tests_native.ms`: the native engine against the script engine, device by device, with
+  float64 and with float32 linear solves (about 45 s). Fields agree to about 1e-13 either way,
+  with identical Newton iteration counts.
 - `view2d.ms`: viewer with heat maps of structure, potential, electron and hole density, and
   current (with direction arrows), for an NMOS, PMOS (N / P keys) or inverter (I); gate and
   drain (or input and supply) controls; Id-Vg and Id-Vd sweeps, or the inverter's transfer
@@ -75,6 +91,13 @@ not help; a deeper, more heavily doped well fixed it, as in a real process.
 
 ## Speed
 
-MOSFET: about 35 ms per Newton iteration (script assembly of the Jacobian dominates;
-`bandSolve` takes about 10 ms of it), so a DC bias point takes 0.2-1 s. Inverter: about
-70 ms per iteration, 0.4-1.5 s per DC point for small bias steps.
+Per Newton iteration (Apple M6, one core):
+
+| Device | Unknowns | Script engine | Native, float64 | Native, float32 |
+|---|---|---|---|---|
+| MOSFET | 7680 | 35 ms | 7.5 ms | 4 ms |
+| Inverter | 16.5k | 70 ms | 16 ms | about 10 ms |
+
+In the native engine, Jacobian assembly takes about 0.35 ms on the inverter; nearly all the
+rest is the banded LU factorization, whose cost grows as unknowns x (3 x rows)^2. See
+`../plugins/semisim/README.md` for what would make it faster.

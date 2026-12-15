@@ -41,6 +41,26 @@ if not semi1d.useBandSolve then
 	print "ERROR: semi2d needs the semisim plugin (run with the engine built in ../build)."
 end if
 
+// Which engine builds and solves devices: "native" (the C++ reference engine
+// in the semisim plugin) or "script" (this file: the float64 oracle).  Set
+// semi2d.engine before building a device; geometry is painted in script
+// either way.
+engine = "script"
+if semi1d.useBandSolve and semisim.hasIndex("create") then engine = "native"
+
+// The native engine does Newton's linear solves in float32 (residuals and
+// state stay float64), as notes/gpu_compute.md asks; the script engine's
+// precision is params.single (default 0: float64 throughout).
+nativeSingle = 1
+
+// Command-line switches, for any script that uses this module:
+//   --script   use the script engine
+//   --single   float32 linear solves in the script engine too
+//   --double   float64 linear solves in the native engine too
+if shellArgs.indexOf("--script") != null then engine = "script"
+if shellArgs.indexOf("--single") != null then params.single = 1
+if shellArgs.indexOf("--double") != null then nativeSingle = 0
+
 // Add v to map[key] (a sparse vector), treating a missing key as 0.
 addTo = function(map, key, v)
 	if map.hasIndex(key) then map[key] += v else map[key] = v
@@ -143,6 +163,7 @@ Device.labelMetal = function
 end function
 
 Device.build = function
+	if engine == "native" then return self.buildNative
 	if not self.labelMetal then return null
 	Nx = self.Nx; Nz = self.Nz; N = self.N
 	hx = self.hx; hz = self.hz; mat = self.mat
@@ -748,6 +769,123 @@ Device.cellAt = function(x, z)
 		iz += 1
 	end while
 	return ix * self.Nz + iz
+end function
+
+//----------------------------------------------------------------------
+// The native engine, behind the same interface.  The C++ device lives in
+// self.handle; after each call, pull copies its state (fields, node voltages,
+// iteration counts) into the same members the script engine keeps.
+
+NativeDevice = new Device
+
+Device.buildNative = function
+	p = {}
+	for k in params.indexes
+		p[k] = params[k]
+	end for
+	p.single = nativeSingle
+	h = semisim.create(self.hx, self.hz, self.mat, self.C, self.node, self.wf, p)
+	if h isa error then
+		print "ERROR: " + h
+		return null
+	end if
+	self.__isa = NativeDevice
+	self.engine = "native"
+	self.handle = h
+	self.si = []; self.metal = []
+	for m in self.mat
+		self.si.push m == "si"
+		self.metal.push m == "metal"
+	end for
+	self.nodes = {}
+	for nd in semisim.nodes(h)
+		self.nodes[nd.name] = nd
+	end for
+	self.metalPieces = semisim.pieces(h)
+	self.pull
+	self.labelCells
+	return self
+end function
+
+// Name every metal cell after its node (the engine names unnamed conductors
+// "metalK", in the order it finds them).
+NativeDevice.labelCells = function
+	k = 0
+	for piece in self.metalPieces
+		k += 1
+		name = null
+		for c in piece
+			if self.node[c] != null then name = self.node[c]
+		end for
+		if name == null then name = "metal" + k
+		for c in piece
+			self.node[c] = name
+		end for
+	end for
+end function
+
+NativeDevice.pull = function
+	h = self.handle
+	f = semisim.fields(h)
+	self.phi = f.phi; self.n = f.n; self.p = f.p
+	for nd in semisim.nodes(h)
+		m = self.nodes[nd.name]
+		m.v = nd.v; m.floating = nd.floating; m.q0 = nd.q0; m.ohmic = nd.ohmic
+	end for
+	s = semisim.status(h)
+	self.time = s.time; self.lastDt = s.lastDt
+	self.newtonTotal = s.newtonTotal; self.lastIterations = s.lastIterations
+	self.message = s.message
+end function
+
+NativeDevice.solveDC = function(biases={}, maxStep=4)
+	ok = semisim.solveDC(self.handle, biases, maxStep)
+	self.pull
+	if not ok then print "WARNING: " + self.message
+	return ok
+end function
+
+NativeDevice.setBias = function(name, v)
+	semisim.setNode self.handle, name, v
+	self.pull
+end function
+
+NativeDevice.setDriven = function(name, v=null)
+	semisim.setNode self.handle, name, v, 0
+	self.pull
+end function
+
+NativeDevice.setFloating = function(name, charge=null)
+	semisim.setNode self.handle, name, null, 1, charge
+	self.pull
+end function
+
+NativeDevice.step = function(dt)
+	ok = semisim.step(self.handle, dt)
+	self.pull
+	if not ok then print "ERROR: " + self.message
+	return ok
+end function
+
+NativeDevice.terminalCurrent = function(name)
+	return semisim.current(self.handle, name)
+end function
+
+NativeDevice.conductionCurrent = function(name)
+	return semisim.current(self.handle, name, 1)
+end function
+
+NativeDevice.nodeCharge = function(name)
+	return semisim.charge(self.handle, name)
+end function
+
+NativeDevice.currentDensity = function(carrier="both")
+	return semisim.currentDensity(self.handle, carrier)
+end function
+
+NativeDevice.newton = function(dt=null)
+	print "ERROR: NativeDevice.newton is not available; use solveDC or step"
+	return 0
 end function
 
 //----------------------------------------------------------------------

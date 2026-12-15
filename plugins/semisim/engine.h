@@ -1,0 +1,161 @@
+//
+//  plugins/semisim/engine.h
+//
+//  The C++ reference engine: a 2D drift-diffusion-Poisson device simulator on a
+//  rectangular grid (a vertical slice).  It is a port of proto2d/semi2d.ms,
+//  which stays as its float64 test oracle, and it has no MiniScript
+//  dependencies (plugin.cpp binds it).
+//
+//  Scaled units, as in the prototypes: potential in VT, density in N0, length
+//  in Debye lengths, permittivity relative to silicon, D = mu, time in
+//  LD^2 / (mu0 VT).  Poisson:  -div(eps grad phi) = p - n + C.
+//
+//  Grid: Nx columns of widths hx, Nz rows of heights hz; cell c = ix*Nz + iz.
+//  Newton unknowns 3c + 0, 1, 2 = phi, n, p of cell c, so the Jacobian is
+//  banded with half-bandwidth about 3*Nz.  Floating-node voltages are extra
+//  unknowns, eliminated around the banded part with a Schur complement.
+//
+//  Precision: state and residuals are double.  Linear solves are double, or
+//  float with Params::single (the open float32 question; see
+//  notes/gpu_compute.md).
+//
+
+#pragma once
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace semisim {
+
+enum class Material : uint8_t { Vacuum, Silicon, Oxide, Metal };
+
+// Relative permittivity of a (non-metal) material.
+double Permittivity(Material m);
+
+struct Params {
+	double ni = 1e-5;      // intrinsic density
+	double mun = 1;        // electron mobility
+	double mup = 0.35;     // hole mobility
+	double tau = 1000;     // SRH lifetime
+	bool single = false;   // float32 linear solves
+};
+
+// An electrode: all metal with one name, plus unnamed conductors ("metalK").
+struct Node {
+	std::string name;
+	double v = 0;          // voltage (VT)
+	bool floating = false; // voltage is an unknown
+	double q0 = 0;         // charge kept by a floating node touching only dielectric (DC)
+	bool ohmic = false;    // touches silicon
+};
+
+// Bernoulli function B(x) = x / (e^x - 1) and its derivative.
+double Bern(double x);
+double BernD(double x);
+// Neutral equilibrium densities for net doping C.
+void Neutral(double C, double ni, double& n, double& p);
+
+// Banded LU with partial pivoting (LAPACK band storage), in float or double.
+template <typename T>
+struct BandLU {
+	long n = 0, kl = 0, ku = 0, ldab = 0, kv = 0;
+	std::vector<T> ab;
+	std::vector<long> ipiv;
+	void Resize(long n, long kl, long ku);
+	void Clear();
+	inline void Add(long i, long j, T v) { ab[kv + i - j + j*ldab] += v; }
+	long Factor();                     // -1 on success, else the zero-pivot column
+	void Solve(T* b) const;            // in place
+};
+
+class Device {
+public:
+	Device(const std::vector<double>& hx, const std::vector<double>& hz, const Params& params);
+
+	// Geometry, filled in before Build (all of size N).
+	std::vector<Material> mat;
+	std::vector<double> doping;            // net C = ND - NA (silicon only)
+	std::vector<std::string> cellName;     // node name painted on metal ("" = none)
+	std::vector<double> workFn;            // work-function offset of metal (VT)
+
+	// Label the metal, set up the faces, and solve equilibrium.  Returns false,
+	// with a message, if the geometry is invalid.
+	bool Build(std::string& error);
+
+	// Grid and parameters
+	int Nx, Nz, N;
+	std::vector<double> hx, hz;
+	Params params;
+
+	// Nodes, and the conductors (lists of metal cells) that make them up
+	std::vector<Node> nodes;
+	std::vector<std::vector<int>> pieces;
+	std::vector<int> cellNode;             // node index of each metal cell, else -1
+	int FindNode(const std::string& name) const;
+
+	// State
+	std::vector<double> phi, n, p;
+	double time = 0;
+	double lastDt = 0;                     // 0 after a DC solve
+	int newtonTotal = 0, lastIterations = 0;
+	// Seconds spent in Newton assembly, factorization and solves (cumulative)
+	double tAssemble = 0, tFactor = 0, tSolve = 0;
+	std::string message;                   // last warning or error
+
+	// Node control.  These take effect at the next solve or step.
+	void SetVoltage(int k, double v);
+	void SetDriven(int k);
+	void SetFloating(int k, double charge);
+
+	// Steady state at new driven-node voltages (node index, voltage), by
+	// continuation with step halving.  Returns false (leaving the device at the
+	// last bias it solved) on failure.
+	bool SolveDC(const std::vector<int>& which, const std::vector<double>& volts, double maxStep = 4);
+	// One backward-Euler step to the present voltages, split on failure.
+	bool Step(double dt, int depth = 0);
+	// Fully coupled Newton for one step of length dt (dt <= 0: steady state).
+	// Returns the iteration count, or 0 if it did not converge.
+	int Newton(double dt, int maxIter = 30, double tol = 1e-8);
+
+	// Observables
+	double TerminalCurrent(int k, bool conductionOnly = false) const;
+	double NodeCharge(int k) const;
+	// Conventional current density per cell, averaged from its faces.
+	// carrier: 'n', 'p' or 'b' (both).
+	void CurrentDensity(char carrier, std::vector<double>& jx, std::vector<double>& jz) const;
+
+private:
+	struct Face {
+		int a, b;            // cells; b = -1 for a face against metal
+		double T;            // Poisson transmissibility
+		double CC;           // carrier conductance factor (area / distance)
+		bool act;            // carriers flow (silicon both sides, or ohmic contact)
+		int node;            // metal node of a boundary face, else -1
+		double n0, p0;       // contact densities
+		double off;          // gate work-function offset
+		uint8_t dir;         // 0: x face, 1: z face
+	};
+	std::vector<Face> faces;
+	std::vector<double> eps, vol, bphi;
+	std::vector<uint8_t> si, metal;
+
+	// Saved at the start of each step
+	std::vector<double> phiOld, nOld, pOld, bphiOld, qOld;
+	std::vector<double> stepStartPhi, stepStartBphi;
+
+	struct Snapshot { std::vector<double> phi, n, p, v; };
+	Snapshot Save() const;
+	void Restore(const Snapshot& s);
+
+	bool LabelMetal(std::string& error);
+	void UpdateBoundary();
+	void SaveOld();
+	int SolveEquilibrium(int maxIter = 100, double tol = 1e-11);
+
+	// work space, reused between iterations
+	BandLU<double> lu;
+	BandLU<float> luf;
+	std::vector<float> rhsf;
+};
+
+} // namespace semisim
