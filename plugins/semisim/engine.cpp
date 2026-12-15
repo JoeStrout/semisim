@@ -278,6 +278,7 @@ int Device::SolveEquilibrium(int maxIter, double tol) {
 // Fully coupled Newton on (phi, n, p) and the floating-node voltages.
 
 int Device::Newton(double dt, int maxIter, double tol) {
+	if (tol <= 0) tol = params.tol;
 	const bool transient = dt > 0;
 	const long M = 3L * N;
 	const double ni = params.ni, ni2 = ni*ni, tau = params.tau, mun = params.mun, mup = params.mup;
@@ -290,9 +291,14 @@ int Device::Newton(double dt, int maxIter, double tol) {
 
 	const bool single = params.single;
 	const int P = ThreadsWanted();
-	if (single && sfKey != P) { sf.Setup(Nx, 3*Nz, P); sfKey = P; }
-	if (!single && sdKey != P) { sd.Setup(Nx, 3*Nz, P); sdKey = P; }
+	if (single && sfKey != P) { sf.Setup(Nx, 3*Nz, P); sfKey = P; factorsValid = false; }
+	if (!single && sdKey != P) { sd.Setup(Nx, 3*Nz, P); sdKey = P; factorsValid = false; }
+	if (factSingle != single || factKey != P || factFl != fl) factorsValid = false;
+	const bool reuse = params.reuse > 0;
+	// jac: assemble the Jacobian and factor it this iteration
+	bool jac = true;
 	auto add = [&](long i, long j, double v) {
+		if (!jac) return;
 		if (single) sf.Add(i, j, (float)v); else sd.Add(i, j, v);
 	};
 
@@ -300,13 +306,20 @@ int Device::Newton(double dt, int maxIter, double tol) {
 	std::vector<std::vector<double>> rhs(K + 1, std::vector<double>(M));
 	std::vector<std::vector<double>> Crow(K, std::vector<double>(M));
 	std::vector<double> G(K), D(K * K);
+	double lastStep = 0;
+	lastFactors = 0;
 
 	for (int it = 1; it <= maxIter; it++) {
 		double t0 = Now();
-		if (single) sf.Clear(); else sd.Clear();
-		for (auto& v : rhs) std::fill(v.begin(), v.end(), 0.0);
-		for (auto& v : Crow) std::fill(v.begin(), v.end(), 0.0);
-		std::fill(D.begin(), D.end(), 0.0);
+		jac = !reuse || !factorsValid;
+		if (jac) {
+			if (single) sf.Clear(); else sd.Clear();
+			for (auto& v : rhs) std::fill(v.begin(), v.end(), 0.0);
+			for (auto& v : Crow) std::fill(v.begin(), v.end(), 0.0);
+			std::fill(D.begin(), D.end(), 0.0);
+		} else {
+			std::fill(rhs[0].begin(), rhs[0].end(), 0.0);
+		}
 		std::vector<double>& R = rhs[0];
 		for (int k = 0; k < K; k++) {
 			const Node& nd = nodes[fl[k]];
@@ -329,14 +342,14 @@ int Device::Newton(double dt, int maxIter, double tol) {
 			add(a, a+2, hv);
 			double Dn = tau * (nc + pc + 2*ni);
 			double U = (nc*pc - ni2) / Dn;
-			double dUdn = hv * (pc - tau*U) / Dn, dUdp = hv * (nc - tau*U) / Dn;
 			R[a+1] += hv*U; R[a+2] += hv*U;
-			double tn = 0;
 			if (transient) {
 				R[a+1] += hv * (nc - nOld[c]) / dt;
 				R[a+2] += hv * (pc - pOld[c]) / dt;
-				tn = hv / dt;
 			}
+			if (!jac) continue;
+			double dUdn = hv * (pc - tau*U) / Dn, dUdp = hv * (nc - tau*U) / Dn;
+			double tn = transient ? hv / dt : 0;
 			add(a+1, a+1, dUdn + tn);
 			add(a+1, a+2, dUdp);
 			add(a+2, a+1, dUdn);
@@ -360,11 +373,13 @@ int Device::Newton(double dt, int maxIter, double tol) {
 				add(a, a, -t);
 				k = kOf[F.node];
 				if (k >= 0) {
-					rhs[1+k][a] += t;
+					if (jac) rhs[1+k][a] += t;
 					if (transient || !nodes[fl[k]].ohmic) {
 						G[k] += t*u;
-						Crow[k][a] -= t;
-						D[k*K + k] += t;
+						if (jac) {
+							Crow[k][a] -= t;
+							D[k*K + k] += t;
+						}
 					}
 				}
 			}
@@ -372,12 +387,16 @@ int Device::Newton(double dt, int maxIter, double tol) {
 			double nB, pB;
 			if (cb >= 0) { nB = n[cb]; pB = p[cb]; } else { nB = F.n0; pB = F.p0; }
 			double cn = mun * F.CC, cp = mup * F.CC;
-			double Bp = Bern(u), Bm = Bern(-u), dBp = BernD(u), dBm = BernD(-u);
+			double Bp = Bern(u), Bm = Bern(-u);
 			double Fn = cn * (n[ca]*Bm - nB*Bp);
-			double Fn_nA = cn*Bm, Fn_nB = -cn*Bp, Fn_u = -cn * (n[ca]*dBm + nB*dBp);
 			double Fp = cp * (p[ca]*Bp - pB*Bm);
-			double Fp_pA = cp*Bp, Fp_pB = -cp*Bm, Fp_u = cp * (p[ca]*dBp + pB*dBm);
 			R[a+1] += Fn; R[a+2] += Fp;
+			if (cb >= 0) { R[b+1] -= Fn; R[b+2] -= Fp; }
+			if (k >= 0) G[k] += (transient ? dt : 1) * (Fn - Fp);
+			if (!jac) continue;
+			double dBp = BernD(u), dBm = BernD(-u);
+			double Fn_nA = cn*Bm, Fn_nB = -cn*Bp, Fn_u = -cn * (n[ca]*dBm + nB*dBp);
+			double Fp_pA = cp*Bp, Fp_pB = -cp*Bm, Fp_u = cp * (p[ca]*dBp + pB*dBm);
 			add(a+1, a+1, Fn_nA);
 			add(a+1, a, -Fn_u);
 			add(a+2, a+2, Fp_pA);
@@ -386,7 +405,6 @@ int Device::Newton(double dt, int maxIter, double tol) {
 				rhs[1+k][a+1] += Fn_u;
 				rhs[1+k][a+2] += Fp_u;
 				double w = transient ? dt : 1;
-				G[k] += w * (Fn - Fp);
 				Crow[k][a+1] += w * Fn_nA;
 				Crow[k][a+2] -= w * Fp_pA;
 				Crow[k][a] -= w * (Fn_u - Fp_u);
@@ -397,7 +415,6 @@ int Device::Newton(double dt, int maxIter, double tol) {
 			add(a+1, b, Fn_u);
 			add(a+2, b+2, Fp_pB);
 			add(a+2, b, Fp_u);
-			R[b+1] -= Fn; R[b+2] -= Fp;
 			add(b+1, b+1, -Fn_nB);
 			add(b+1, b, -Fn_u);
 			add(b+1, a+1, -Fn_nA);
@@ -409,31 +426,44 @@ int Device::Newton(double dt, int maxIter, double tol) {
 		}
 		for (long r = 0; r < M; r++) R[r] = -R[r];
 
-		// Solve [A B; C D] [dx; dv] = -[R; G] by block elimination.
+		// Solve [A B; C D] [dx; dv] = -[R; G] by block elimination.  Without a
+		// new Jacobian, only the residual is solved, with the kept factors and
+		// the kept A^-1 B, C and D.
 		double t1 = Now();
 		tAssemble += t1 - t0;
+		if (jac) {
+			long bad = single ? sf.Factor() : sd.Factor();
+			if (bad >= 0) { message = "Newton: singular matrix"; factorsValid = false; return 0; }
+			factorCount++; lastFactors++;
+		}
+		t0 = Now(); tFactor += t0 - t1;
+		size_t nr = jac ? rhs.size() : 1;
 		if (single) {
-			if (sf.Factor() >= 0) { message = "Newton: singular matrix"; return 0; }
-			t0 = Now(); tFactor += t0 - t1;
-			rhsf.resize(rhs.size());
+			rhsf.resize(nr);
 			std::vector<float*> ptrs;
-			for (size_t q = 0; q < rhs.size(); q++) {
+			for (size_t q = 0; q < nr; q++) {
 				rhsf[q].resize(M);
 				for (long i = 0; i < M; i++) rhsf[q][i] = (float)rhs[q][i];
 				ptrs.push_back(rhsf[q].data());
 			}
 			sf.Solve(ptrs);
-			for (size_t q = 0; q < rhs.size(); q++) {
+			for (size_t q = 0; q < nr; q++) {
 				for (long i = 0; i < M; i++) rhs[q][i] = rhsf[q][i];
 			}
 		} else {
-			if (sd.Factor() >= 0) { message = "Newton: singular matrix"; return 0; }
-			t0 = Now(); tFactor += t0 - t1;
 			std::vector<double*> ptrs;
-			for (auto& v : rhs) ptrs.push_back(v.data());
+			for (size_t q = 0; q < nr; q++) ptrs.push_back(rhs[q].data());
 			sd.Solve(ptrs);
 		}
 		tSolve += Now() - t0;
+		if (jac && reuse) {
+			factorsValid = true; factSingle = single; factKey = P; factFl = fl;
+			factY.assign(rhs.begin() + 1, rhs.end());
+			factC = Crow;
+			factD = D;
+		}
+		const std::vector<std::vector<double>>& Cr = jac ? Crow : factC;
+		const std::vector<double>& DD = jac ? D : factD;
 		std::vector<double>& d = rhs[0];
 		std::vector<double> dv(K);
 		if (K > 0) {
@@ -441,12 +471,12 @@ int Device::Newton(double dt, int maxIter, double tol) {
 			std::vector<double> S(K * K), s(K);
 			for (int k = 0; k < K; k++) {
 				double acc = -G[k];
-				for (long i = 0; i < M; i++) acc -= Crow[k][i] * d[i];
+				for (long i = 0; i < M; i++) acc -= Cr[k][i] * d[i];
 				s[k] = acc;
 				for (int j = 0; j < K; j++) {
-					double sum = D[k*K + j];
-					const std::vector<double>& yj = rhs[1+j];
-					for (long i = 0; i < M; i++) sum -= Crow[k][i] * yj[i];
+					double sum = DD[k*K + j];
+					const std::vector<double>& yj = jac ? rhs[1+j] : factY[j];
+					for (long i = 0; i < M; i++) sum -= Cr[k][i] * yj[i];
 					S[k*K + j] = sum;
 				}
 			}
@@ -455,7 +485,7 @@ int Device::Newton(double dt, int maxIter, double tol) {
 				for (int r = col + 1; r < K; r++) {
 					if (std::fabs(S[r*K + col]) > std::fabs(S[piv*K + col])) piv = r;
 				}
-				if (S[piv*K + col] == 0) { message = "Newton: singular node system"; return 0; }
+				if (S[piv*K + col] == 0) { message = "Newton: singular node system"; factorsValid = false; return 0; }
 				if (piv != col) {
 					for (int j = 0; j < K; j++) std::swap(S[col*K + j], S[piv*K + j]);
 					std::swap(s[col], s[piv]);
@@ -472,7 +502,7 @@ int Device::Newton(double dt, int maxIter, double tol) {
 				dv[r] = acc / S[r*K + r];
 			}
 			for (int j = 0; j < K; j++) {
-				const std::vector<double>& yj = rhs[1+j];
+				const std::vector<double>& yj = jac ? rhs[1+j] : factY[j];
 				for (long i = 0; i < M; i++) d[i] -= yj[i] * dv[j];
 			}
 		}
@@ -498,9 +528,15 @@ int Device::Newton(double dt, int maxIter, double tol) {
 			UpdateBoundary();
 		}
 		lastIterations = it;
-		if (!(maxPhi == maxPhi) || !(maxRel == maxRel)) { message = "Newton: NaN"; return 0; }
+		iterCount++;
+		if (!(maxPhi == maxPhi) || !(maxRel == maxRel)) { message = "Newton: NaN"; factorsValid = false; return 0; }
 		if (maxPhi < tol && maxRel < tol) return it;
+		// With kept factors, refactor when the step stops shrinking fast enough.
+		double step = std::max(maxPhi, maxRel);
+		if (reuse && !jac && lastStep > 0 && step > params.reuse * lastStep) factorsValid = false;
+		lastStep = step;
 	}
+	factorsValid = false;
 	return 0;
 }
 
@@ -545,7 +581,7 @@ bool Device::SolveDC(const std::vector<int>& which, const std::vector<double>& v
 			frac = tryF;
 			newtonTotal += it;
 			if (frac >= 1) break;
-			if (it < 6) step *= 1.5;
+			if (lastFactors < 6) step *= 1.5;
 		} else {
 			Restore(snap);
 			step /= 2;

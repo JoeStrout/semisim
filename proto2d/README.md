@@ -37,6 +37,17 @@ switches to any script that imports `semi2d`:
   float64 and with float32 linear solves, then the native engine against itself with 1 to
   6 strips in its parallel solver (about 50 s). Fields agree to about 1e-13 either way,
   with identical Newton iteration counts.
+- `design2d.ms`: device designs as a player would draw them, and an automatic mesher. A
+  design is a stack of layers (each with its own thickness, so the gate oxide is a layer,
+  not a drawn feature) crossed with a lateral grid of a chosen unit (1 or 2 LD). `mesh`
+  turns it into a `semi2d` device: design columns are subdivided near every lateral change,
+  and rows are refined at the silicon surface (0.25 LD) and at junctions, grading smoothly
+  to coarse cells elsewhere. `designMOSFET` and `designInverter` reproduce `makeMOSFET` and
+  `makeInverter` (on a 2 LD grid, their 1 LD details round up to 2).
+- `bench.ms`: speed against fidelity for solver and mesh shortcuts (Newton tolerance,
+  factorization reuse, time-step policy, coarser columns and rows), each compared with the
+  exact baseline on NMOS currents and the inverter's transfer curve and switching delays
+  (`../raylib-miniscript bench.ms [config ...]`; about 45 s for all).
 - `view2d.ms`: viewer with heat maps of structure, potential, electron and hole density, and
   current (with direction arrows), for an NMOS, PMOS (N / P keys) or inverter (I); gate and
   drain (or input and supply) controls; Id-Vg and Id-Vd sweeps, or the inverter's transfer

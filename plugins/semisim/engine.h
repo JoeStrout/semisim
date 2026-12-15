@@ -41,6 +41,12 @@ struct Params {
 	double tau = 1000;     // SRH lifetime
 	bool single = false;   // float32 linear solves
 	int threads = 0;       // strips factored in parallel (0: automatic)
+	double tol = 1e-8;     // Newton convergence: largest potential step (VT) and relative density step
+	// Factorization reuse (a chord / modified Newton method): 0 = factor every
+	// iteration.  Otherwise keep the factored Jacobian, across iterations,
+	// DC continuation steps and time steps, and refactor only when an
+	// iteration fails to shrink the step by at least this ratio (e.g. 0.5).
+	double reuse = 0;
 };
 
 // An electrode: all metal with one name, plus unnamed conductors ("metalK").
@@ -88,6 +94,8 @@ public:
 	double time = 0;
 	double lastDt = 0;                     // 0 after a DC solve
 	int newtonTotal = 0, lastIterations = 0;
+	int lastFactors = 0;                   // factorizations in the last Newton call
+	long iterCount = 0, factorCount = 0;   // Newton iterations and factorizations (cumulative)
 	// Seconds spent in Newton assembly, factorization and solves (cumulative)
 	double tAssemble = 0, tFactor = 0, tSolve = 0;
 	std::string message;                   // last warning or error
@@ -105,7 +113,8 @@ public:
 	bool Step(double dt, int depth = 0);
 	// Fully coupled Newton for one step of length dt (dt <= 0: steady state).
 	// Returns the iteration count, or 0 if it did not converge.
-	int Newton(double dt, int maxIter = 30, double tol = 1e-8);
+	// tol <= 0 means params.tol.
+	int Newton(double dt, int maxIter = 30, double tol = 0);
 
 	// Observables
 	double TerminalCurrent(int k, bool conductionOnly = false) const;
@@ -147,6 +156,13 @@ private:
 	StripSolver<float> sf;
 	int sdKey = -1, sfKey = -1;
 	std::vector<std::vector<float>> rhsf;
+	// The factored Jacobian kept for reuse, with its floating-node terms
+	bool factorsValid = false, factSingle = false;
+	int factKey = -1;
+	std::vector<int> factFl;
+	std::vector<std::vector<double>> factY, factC;   // A^-1 B columns, and C rows
+	std::vector<double> factD;
+	void InvalidateFactors() { factorsValid = false; }
 public:
 	// Strips the Newton solver uses at present (after the first solve).
 	int StripCount() const { return params.single ? sf.StripCount() : sd.StripCount(); }

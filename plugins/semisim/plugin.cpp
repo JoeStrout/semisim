@@ -146,6 +146,8 @@ void FillDevice(ValueDict& m) {
 			params.tau = DictNumber(d, "tau", params.tau).DoubleValue();
 			params.single = DictNumber(d, "single", 0).DoubleValue() != 0;
 			params.threads = (int)DictNumber(d, "threads", 0).DoubleValue();
+			params.tol = DictNumber(d, "tol", params.tol).DoubleValue();
+			params.reuse = DictNumber(d, "reuse", params.reuse).DoubleValue();
 		}
 		semisim::Device* dev = new semisim::Device(hx, hz, params);
 		ValueList ml = vm.GetList(), nl = vn.GetList();
@@ -173,7 +175,7 @@ void FillDevice(ValueDict& m) {
 	m.SetValue("create", WithNote(f,
 		"Make a device: column widths hx, row heights hz, and per cell (c = ix*Nz + iz) a material "
 		"(\"si\", \"ox\", \"vac\" or \"metal\"), net doping, node name (metal; null for none) and "
-		"work-function offset; params is an optional map of ni, mun, mup, tau, single, threads.  Labels the metal "
+		"work-function offset; params is an optional map of ni, mun, mup, tau, single, threads, tol, reuse (see setSolver).  Labels the metal "
 		"into nodes and solves equilibrium; returns the device"));
 
 	f = Intrinsic::Create("");
@@ -319,13 +321,17 @@ void FillDevice(ValueDict& m) {
 		d.SetValue("tFactor", Value(dev->tFactor));
 		d.SetValue("tSolve", Value(dev->tSolve));
 		d.SetValue("strips", Value((double)dev->StripCount()));
+		d.SetValue("iterCount", Value((double)dev->iterCount));
+		d.SetValue("factorCount", Value((double)dev->factorCount));
+		d.SetValue("lastFactors", Value((double)dev->lastFactors));
 		return IntrinsicResult(DynamicMap(d));
 	});
 	m.SetValue("status", WithNote(f,
 		"Return a map of time, lastDt (null after a DC solve), newtonTotal (iterations in the last "
 		"DC solve), lastIterations, message (the last warning), and tAssemble, tFactor and tSolve "
-		"(cumulative seconds in Newton assembly, factorization and solves), and strips (strips "
-		"the Newton solver factors in parallel)"));
+		"(cumulative seconds in Newton assembly, factorization and solves), strips (strips "
+		"the Newton solver factors in parallel), iterCount and factorCount (cumulative Newton "
+		"iterations and factorizations) and lastFactors (factorizations in the last Newton call)"));
 
 	f = Intrinsic::Create("");
 	f.AddParam("dev");
@@ -366,6 +372,29 @@ void FillDevice(ValueDict& m) {
 	m.SetValue("setThreads", WithNote(f,
 		"Factor the device's Newton systems in this many strips, one thread each (0: automatic; "
 		"1: plain band LU)"));
+
+	f = Intrinsic::Create("");
+	f.AddParam("dev");
+	f.AddParam("options");
+	f.set_Code(INTRINSIC_LAMBDA {
+		DEVICE_ARG("setSolver")
+		Value vo = context.GetVar("options");
+		if (vo.Type() != ValueType::Map)
+			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.setSolver: options must be a map"));
+		ValueDict d = vo.GetDict();
+		semisim::Params& p = dev->params;
+		p.single = DictNumber(d, "single", p.single ? 1 : 0).DoubleValue() != 0;
+		p.threads = (int)DictNumber(d, "threads", p.threads).DoubleValue();
+		p.tol = DictNumber(d, "tol", p.tol).DoubleValue();
+		p.reuse = DictNumber(d, "reuse", p.reuse).DoubleValue();
+		return IntrinsicResult::Null;
+	});
+	m.SetValue("setSolver", WithNote(f,
+		"Change solver settings from a map with any of: single (float32 linear solves), threads "
+		"(strips; 0 automatic), tol (Newton convergence, default 1e-8: largest potential step "
+		"in VT and relative density step), reuse (0: factor every Newton iteration; r > 0: keep "
+		"the factored Jacobian across iterations and steps, refactoring when an iteration fails "
+		"to shrink the step by the ratio r, e.g. 0.5)"));
 }
 
 void Fill(ValueDict& m) {

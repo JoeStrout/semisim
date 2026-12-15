@@ -894,19 +894,41 @@ end function
 PLUS = 10       // heavy (N+ / P+) doping
 JUNCTION = 4    // source/drain well depth (LD)
 
+// Rows for segments of the given thicknesses, each split into equal rows of
+// about the given height times scale (at least one row per segment, so the
+// segment boundaries stay where they are).
+gradedRows = function(segments, scale=1)
+	hz = []
+	for seg in segments
+		count = round(seg[0] / (seg[1] * scale))
+		if count < 1 then count = 1
+		hz += [seg[0] / count] * count
+	end for
+	return hz
+end function
+
 // Row heights: a top layer (gate electrodes, passivation), the gate oxide,
 // silicon graded from fine at the surface to coarse below, and a body contact.
-mosRows = function(tox=0.5)
+// Segment boundaries at depths 4 (source/drain junctions) and 14 (inverter
+// N-well); rowScale > 1 makes the silicon rows coarser, or rowScale = [s, d]
+// scales the top 6 LD of silicon by s and the rest by d.
+mosRows = function(tox=0.5, rowScale=1)
 	hz = [1, tox/2, tox/2]
-	hz += [0.25] * 8 + [0.5] * 8 + [1] * 6 + [2] * 6
+	if rowScale isa list then
+		// [surface scale (top 6 LD), deep scale]
+		hz += gradedRows([[2, 0.25], [2, 0.5], [2, 0.5]], rowScale[0])
+		hz += gradedRows([[6, 1], [2, 2], [10, 2]], rowScale[1])
+	else
+		hz += gradedRows([[2, 0.25], [2, 0.5], [2, 0.5], [6, 1], [2, 2], [10, 2]], rowScale)
+	end if
 	hz.push 1
 	return hz
 end function
 
 // Start a device on MOS rows, with oxide on top, silicon of the given doping
 // below, and the body contact (node "body", or bodyName) along the bottom.
-mosBase = function(width, bodyDoping, tox=0.5, dx=0.5, bodyName="body")
-	d = Device.make([dx] * round(width / dx), mosRows(tox))
+mosBase = function(width, bodyDoping, tox=0.5, dx=0.5, bodyName="body", rowScale=1)
+	d = Device.make([dx] * round(width / dx), mosRows(tox, rowScale))
 	d.zOx = 1; d.zSi = 1 + tox; d.tox = tox
 	zBody = d.depth - 1
 	d.paint 0, width, 0, d.zSi, "ox"
@@ -931,10 +953,10 @@ end function
 
 // A single MOSFET cross-section: kind "n" (N+ source/drain in a P body) or
 // "p".  L: channel length (gap between the source and drain wells), in LD.
-makeMOSFET = function(kind="n", L=16, tox=0.5, dx=0.5)
+makeMOSFET = function(kind="n", L=16, tox=0.5, dx=0.5, rowScale=1)
 	margin = 2; well = 10
 	if kind == "n" then sgn = 1 else sgn = -1
-	d = mosBase(margin + well + L + well + margin, -sgn, tox, dx)
+	d = mosBase(margin + well + L + well + margin, -sgn, tox, dx, "body", rowScale)
 	paintMOSFET d, margin, kind, L, "source", "gate", "drain", well
 	d.kind = kind; d.L = L
 	d.title = kind.upper + "MOS, L = " + L + " LD, tox = " + tox + " LD"
@@ -952,14 +974,14 @@ end function
 // punches through to the substrate.  (A well of doping 1 and depth 10 leaked
 // about 1.4 units of current at VDD = 40 VT, through the parasitic vertical
 // PNP under the PMOS source.)
-makeInverter = function(L=12, gap=10, nwell=3, wellDepth=14, tox=0.5, dx=0.5)
+makeInverter = function(L=12, gap=10, nwell=3, wellDepth=14, tox=0.5, dx=0.5, rowScale=1)
 	margin = 2; well = 8; tap = 4
 	xn = margin
 	xw = xn + well + L + well + gap        // N-well edge
 	xp = xw + gap
 	xt = xp + well + L + well + 2          // N+ well tap
 	width = xt + tap + margin
-	d = mosBase(width, -1, tox, dx, "gnd")
+	d = mosBase(width, -1, tox, dx, "gnd", rowScale)
 	d.paint xw, width, d.zSi, d.zSi + wellDepth, "si", nwell     // N-well
 	paintMOSFET d, xn, "n", L, "gnd", "in", "out", well
 	paintMOSFET d, xp, "p", L, "out", "in", "vdd", well
