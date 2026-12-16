@@ -19,6 +19,8 @@ faster 3D solvers (step 2) will be checked against.
   to x, y and z. `extrude(design2d, rows)`; `designMOSFET(kind, L, W)`: a MOSFET whose
   wells, contacts and gate run W in y, with body silicon beyond the channel's side edges.
 - `tests3d.ms`: the tests below.
+- `dumpjac.ms`: writes Newton Jacobians from 3D devices for the solver benchmark in
+  `bench/` (see `bench/README.md`).
 - `view3d.ms`: slice viewer for a 3D NMOS: plan view (x-y) at one depth, and sections
   along (x-z) and across (y-z) the channel; click a panel to move the other slices there.
   Gate and drain controls, fields as in `view2d.ms`.

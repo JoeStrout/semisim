@@ -9,6 +9,7 @@
 #include "engine.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <chrono>
 #include <thread>
 
@@ -308,9 +309,11 @@ int Device::Newton(double dt, int maxIter, double tol) {
 	const bool reuse = params.reuse > 0;
 	// jac: assemble the Jacobian and factor it this iteration
 	bool jac = true;
+	bool dumping = false;
 	auto add = [&](long i, long j, double v) {
 		if (!jac) return;
 		if (single) sf.Add(i, j, (float)v); else sd.Add(i, j, v);
+		if (dumping) dumpJ.push_back({(int)i, (int)j, v});
 	};
 
 	// rhs[0] = residual (then the Newton step), rhs[1+k] = column B_k
@@ -323,6 +326,8 @@ int Device::Newton(double dt, int maxIter, double tol) {
 	for (int it = 1; it <= maxIter; it++) {
 		double t0 = Now();
 		jac = !reuse || !factorsValid;
+		dumping = jac && dumpLeft > 0;
+		dumpJ.clear();
 		if (jac) {
 			if (single) sf.Clear(); else sd.Clear();
 			for (auto& v : rhs) std::fill(v.begin(), v.end(), 0.0);
@@ -436,6 +441,7 @@ int Device::Newton(double dt, int maxIter, double tol) {
 			add(b+2, a, Fp_u);
 		}
 		for (long r = 0; r < M; r++) R[r] = -R[r];
+		if (dumping) { DumpJacobian(R); dumpLeft--; dumping = false; }
 
 		// Solve [A B; C D] [dx; dv] = -[R; G] by block elimination.  Without a
 		// new Jacobian, only the residual is solved, with the kept factors and
@@ -549,6 +555,32 @@ int Device::Newton(double dt, int maxIter, double tol) {
 	}
 	factorsValid = false;
 	return 0;
+}
+
+// The dump format (native byte order): int32 Nx, Ny, Nz, K (floating nodes),
+// int64 M (unknowns), int64 T (triplets, duplicates not merged); then T of
+// (int32 i, int32 j, double v); then M doubles of -residual; then N doubles
+// each of n and p; then N bytes of the cell flags (1 silicon, 2 metal).
+void Device::DumpJacobian(const std::vector<double>& R) {
+	std::string path = dumpPath + "_" + std::to_string(dumpIndex++) + ".bin";
+	FILE* fp = std::fopen(path.c_str(), "wb");
+	if (!fp) return;
+	int32_t hdr[4] = {Nx, Ny, Nz, 0};
+	for (const Node& nd : nodes) if (nd.floating) hdr[3]++;
+	int64_t sz[2] = {(int64_t)R.size(), (int64_t)dumpJ.size()};
+	std::fwrite(hdr, sizeof hdr, 1, fp);
+	std::fwrite(sz, sizeof sz, 1, fp);
+	for (const Triplet& t : dumpJ) {
+		std::fwrite(&t.i, 4, 1, fp); std::fwrite(&t.j, 4, 1, fp); std::fwrite(&t.v, 8, 1, fp);
+	}
+	std::fwrite(R.data(), 8, R.size(), fp);
+	std::fwrite(n.data(), 8, N, fp);
+	std::fwrite(p.data(), 8, N, fp);
+	std::vector<uint8_t> flags(N);
+	for (int c = 0; c < N; c++) flags[c] = si[c] ? 1 : metal[c] ? 2 : 0;
+	std::fwrite(flags.data(), 1, N, fp);
+	std::fclose(fp);
+	dumpJ.clear();
 }
 
 //----------------------------------------------------------------------

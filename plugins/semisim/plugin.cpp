@@ -406,6 +406,9 @@ void FillDevice(ValueDict& m) {
 		p.gummelInner = (int)DictNumber(d, "gummelInner", p.gummelInner).DoubleValue();
 		p.gummelRelax = DictNumber(d, "gummelRelax", p.gummelRelax ? 1 : 0).DoubleValue() != 0;
 		p.gummelDtDC = DictNumber(d, "gummelDtDC", p.gummelDtDC).DoubleValue();
+		Value vd = d.Lookup(Value(String("dumpPath")), Value::Null);
+		if (!vd.IsNull()) dev->dumpPath = vd.ToString().c_str();
+		dev->dumpLeft = (int)DictNumber(d, "dumpCount", dev->dumpLeft).DoubleValue();
 		return IntrinsicResult::Null;
 	});
 	m.SetValue("setSolver", WithNote(f,
@@ -417,7 +420,9 @@ void FillDevice(ValueDict& m) {
 		"of coupled Newton; tol then bounds each outer iteration's changes), gummelMax (outer "
 		"iterations allowed, default 400), gummelInner (Poisson Newton iterations per outer "
 		"iteration, default 1), gummelRelax (1: in transients, give Gummel's Poisson step the "
-		"carriers' conductivity, for steps much longer than the dielectric relaxation time)"));
+		"carriers' conductivity, for steps much longer than the dielectric relaxation time); and, "
+		"for solver experiments, dumpPath and dumpCount (write the next dumpCount Newton Jacobians "
+		"to dumpPath_K.bin)"));
 }
 
 void Fill(ValueDict& m) {

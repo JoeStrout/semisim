@@ -42,3 +42,5 @@ compile_commands.json
 
 # Claude Code local settings
 .claude/settings.local.json
+proto3d/bench/dumps/
+proto3d/bench/bench

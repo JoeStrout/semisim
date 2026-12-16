@@ -119,6 +119,10 @@ public:
 	// Seconds spent in Newton assembly, factorization and solves (cumulative)
 	double tAssemble = 0, tFactor = 0, tSolve = 0;
 	std::string message;                   // last warning or error
+	// Solver experiments: write the next dumpLeft Newton Jacobians, with their
+	// residuals, to dumpPath_K.bin (format in DumpJacobian)
+	std::string dumpPath;
+	int dumpLeft = 0, dumpIndex = 0;
 
 	// Node control.  These take effect at the next solve or step.
 	void SetVoltage(int k, double v);
@@ -189,6 +193,9 @@ private:
 	std::vector<std::vector<double>> factY, factC;   // A^-1 B columns, and C rows
 	std::vector<double> factD;
 	void InvalidateFactors() { factorsValid = false; }
+	struct Triplet { int i, j; double v; };
+	std::vector<Triplet> dumpJ;
+	void DumpJacobian(const std::vector<double>& R);
 public:
 	// Strips the Newton solver uses at present (after the first solve).
 	int StripCount() const { return params.single ? sf.StripCount() : sd.StripCount(); }
