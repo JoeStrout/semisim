@@ -8,6 +8,8 @@ plugins work).
 | `engine.h`, `engine.cpp` | The reference engine. Plain C++17, no MiniScript dependencies |
 | `band.h` | Banded LU with partial pivoting (float or double) |
 | `strips.h` | Parallel strip solver for the Newton systems (exact LU, one thread per strip) |
+| `sparse.h` | Sparse solvers for 3D: Accelerate sparse LU, GMRES + block ILU, GMRES + tiles (see proto3d/bench/README.md) |
+| `plugin.cmake` | Links Apple's Accelerate framework on macOS |
 | `plugin.cpp` | MiniScript bindings: the `semisim` module |
 | `test.ms` | Tests of `semisim.bandSolve` |
 | `tests/strip_test.cpp` | Standalone test and benchmark of the strip solver (build command inside) |
@@ -20,7 +22,9 @@ these functions directly.
 ## The engine
 
 - Rectangular grid: 2D (column widths, row heights; a slice of unit depth), or 3D
-  (column widths, depths, row heights; a tensor-product grid). A 2D device is the 3D case
+  (column widths, depths, row heights; a tensor-product grid), or a column mesh (x-y
+  rectangles of any sizes, each a stack of the same rows; faces between unequal columns
+  are split over their shared segments). A 2D device is the 3D case
   with one cell of depth 1, and computes exactly the same numbers. Materials silicon, oxide,
   vacuum and metal; net doping per cell.
 - Metal is grouped into conductors by connectivity, and conductors into nodes by name.
@@ -41,6 +45,7 @@ these functions directly.
 | Function | Purpose |
 |---|---|
 | `create(hx, hz, mat, doping, names, workFn, params)` | Make a device from per-cell lists (cell (ix*Ny + iy)*Nz + iz); labels metal, solves equilibrium; returns a handle. `params.hy`, a list of depths, makes it 3D |
+| `createColumns(columns, hz, mat, doping, names, workFn, params)` | The same on a column mesh: columns a flat list [x0, y0, wx, wy, ...], each a stack of the rows hz (cell k*Nz + iz); neighbors are found from shared edges |
 | `nodes(dev)` | List of node maps: name, v, floating, q0, ohmic |
 | `pieces(dev)` | Conductors, as lists of metal cell indexes |
 | `setNode(dev, name, v, floating, charge)` | Set a node's voltage, make it floating or driven |
@@ -50,13 +55,16 @@ these functions directly.
 | `charge(dev, name)` | Charge on a node's metal |
 | `fields(dev)` | Map of lists phi, n, p |
 | `currentDensity(dev, carrier)` | [Jx, Jz] per cell ([Jx, Jy, Jz] in 3D) |
-| `status(dev)` | time, lastDt, newtonTotal, lastIterations, message, solver timings, iteration and factorization counts (Gummel: outer iterations, scalar factorizations, linearCount) |
+| `status(dev)` | time, lastDt, newtonTotal, lastIterations, message, solver timings, iteration and factorization counts (Gummel: outer iterations, scalar factorizations, linearCount), solver (band, sparse LU, tiles or GMRES+ILU), gmresIterations, gmresTotal (cumulative), tiles |
 | `setSingle(dev, single)` | float32 (1) or float64 (0) linear solves |
 | `setThreads(dev, threads)` | Strips (threads) for the Newton solver; 0: automatic (2) |
-| `setSolver(dev, options)` | Any of single, threads, tol (Newton tolerance, default 1e-8), reuse (0: factor every iteration; r: keep the factored Jacobian until an iteration shrinks the step by less than r); experimental: gummel (1: Gummel iteration instead of Newton), gummelRelax (1: Poisson step with the carriers' conductivity; needed for transients), gummelDtDC (its pseudo time step in DC with a floating output, default 1000), gummelInner, gummelMax; for solver experiments, dumpPath and dumpCount (write the next dumpCount Newton Jacobians to dumpPath_K.bin; see proto3d/bench) |
+| `setSolver(dev, options)` | Any of single, threads, tol (Newton tolerance, default 1e-8), reuse (0: factor every iteration; r: keep the factored Jacobian until an iteration shrinks the step by less than r); linear (0 automatic: banded in 2D; in 3D sparse LU, or tiles above 50k cells; 1 banded; 2 sparse: direct LU on macOS 15.5+, else GMRES + ILU(2); 3 GMRES + ILU; 4 GMRES + tiles), linearTol (GMRES tolerance, default 1e-8), tileSize and tileOverlap (default 24 and 2 columns), predict (1: start each time step, and each DC continuation step, from the last one's change, extrapolated); experimental: gummel (1: Gummel iteration instead of Newton), gummelRelax (1: Poisson step with the carriers' conductivity; needed for transients), gummelDtDC (its pseudo time step in DC with a floating output, default 1000), gummelInner, gummelMax; for solver experiments, dumpPath and dumpCount (write the next dumpCount Newton Jacobians to dumpPath_K.bin; see proto3d/bench) |
 | `bandSolve(rows, cols, vals, rhs, single)` | General banded solve from triplets |
 
 `info semisim.create` (and so on) shows each function's full note.
+
+With the environment variable `SEMISIM_TRACE` set, the engine prints each Newton
+iteration's step sizes, damping and GMRES iterations to stderr.
 
 ## Speed, and what next
 

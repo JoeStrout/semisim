@@ -9,6 +9,11 @@ solve the same Newton systems, on real Jacobians dumped from the engine.
     cd bench
     ./build.sh                                 # macOS 15.5+ (Accelerate sparse LU)
     ./bench dumps/nmos8_0.bin dumps/inv4_0.bin dumps/inv8_0.bin
+    cd ..; ../raylib-miniscript scale3d.ms 2 2 --dump bench/dumps   # the inverter arrays (10 minutes)
+    cd bench; ./bench --only tiles --tile 24 --tol 1e-6 dumps/array2x2_0.bin
+
+Options: `--only` (methods), `--tile` and `--overlap` (tiles), `--tol` (GMRES),
+`--threads`; see the top of bench.cpp.
 
 Every method solves the same system, scaled so that the unknowns are dphi
 (VT), dn/n and dp/p (the measure Newton's convergence test uses) and each
@@ -22,6 +27,8 @@ reference solution in that measure; "residual" is the relative residual.
 | nmos8 | NMOS L=8, W=8, default mesh, DC step gate 24 to 28, drain 20 | 48x18x17 = 14.7k | 44k |
 | inv4 | CMOS inverter extruded 4 cells deep (6 LD), mid-switch transient, output floating | 172x4x32 = 22k | 66k |
 | inv8 | the same, 8 cells deep (12 LD) | 172x8x32 = 44k | 132k |
+| array1x1 | one 3D inverter (design3d.designInverterArray, L=8, W=8), mid-switch | 114x18x21 = 43k | 129k |
+| array2x2 | 2 rows of 2-stage inverter chains | 238x46x21 = 230k | 690k |
 
 ## Results (Apple M6, double unless noted)
 
@@ -63,3 +70,68 @@ Findings:
   bottleneck.
 - Accelerate is macOS only (15.5+).  Other platforms need another sparse direct
   solver or the ILU fallback.
+
+## Tiles (restricted additive Schwarz)
+
+The grid's x-y columns are split into tiles (full depth), each extended by an
+overlap of a few columns and factored by sparse LU; GMRES iterates on the
+whole system with all tile solves as the preconditioner.  The substrate's
+ground contact under everything makes potential disturbances decay over
+about the slab thickness, so no coarse (global) correction is needed: the
+iteration count hardly grows with the device.
+
+GMRES iterations (tiles of 32 columns, overlap 2):
+
+| tolerance | array1x1 (4 tiles) | array2x2 (16 tiles) |
+|---|---|---|
+| 1e-4 | 10 | 9 |
+| 1e-6 | 15 | 17 |
+| 1e-8 | 19 | 24 |
+
+On array2x2, tolerance 1e-6 (12 threads):
+
+| Tile size | Tiles | Unknowns incl. overlap | Factor (numeric) | GMRES | Solve |
+|---|---|---|---|---|---|
+| 16 | 45 | 1.45x | 1.37 s | 22 it | 0.94 s |
+| 24 | 20 | 1.25x | 2.17 s | 16 it | 0.75 s |
+| 32 | 7 | 1.10x | 4.17 s | 13 it | 0.74 s |
+| (one sparse LU) | 1 | 1x | 11.3 s | - | 0.09 s |
+
+More overlap trades factor time for iterations (32/1: 31 it; 32/4: 18 it).
+Threads: Accelerate already parallelizes each factorization, so factoring
+tiles side by side gains nothing (2.2 s with 1 or 12 threads); a GMRES
+iteration (all tile solves, a matrix product, orthogonalization) is limited
+by memory bandwidth, about 45 ms here (1 thread: 100 ms).
+
+In the engine (`linear` 4, or automatically above 50k cells), each Newton
+iteration solves the whole system, cells and floating-node voltages
+together, by GMRES with the current Jacobian; the tile factors are kept as
+the preconditioner until GMRES slows down (see Device::TileStep).  The
+2x2 array (proto3d/scale3d.ms), DC to VDD 40 then 10 steps of the input ramp:
+
+| Solver | Per time step | Newton it. per step | Factorizations (10 steps) |
+|---|---|---|---|
+| one sparse LU | 18 s | 10 | 15 |
+| tiles (24) | 14.6 s | 7 | 1 |
+| tiles, coarse mesh (`--coarse`: cells up to 2 LD) | 6.8 s | 7 | 1 |
+
+Solves dominate: 2.3 s per Newton iteration against 0.75 s with fresh tile
+factors in the benchmark, so the refactoring policy (now: when GMRES needs
+twice the iterations it took after the last factorization) is too lax.
+
+Then "good enough" settings and the column mesh (design3d.meshColumns; see
+../README.md).  scale3d.ms now defaults to Newton tolerance 1e-3, GMRES
+tolerance 1e-3 and the step predictor (`predict`), which give the same
+output voltages to 3 digits:
+
+| 2x2 array | Cells | DC | Per time step | Newton it. per step | GMRES it. per step |
+|---|---|---|---|---|---|
+| tensor mesh, old settings | 230k | - | 14.6 s | 7 | - |
+| tensor mesh, new settings | 230k | 331 s | 7.8 s | 4.1 | 58 |
+| column mesh, old settings | 137k | 126 s | 8.6 s | 7.2 | - |
+| column mesh, new settings | 137k | 69 s | 2.5 s | 4.4 | 79 |
+
+The predictor saves most: Newton starts each step from the last step's
+change, extrapolated, and takes 4-5 iterations instead of 7-9.  GMRES
+iterations cost about 30 ms each on the column mesh (412k unknowns), and
+are still most of the time.

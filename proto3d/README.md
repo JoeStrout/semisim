@@ -5,26 +5,34 @@ scaled units and parameters as the 2D prototype, whose native-device interface i
 (`../proto2d/semi2d.ms`). Run scripts from this folder with the engine built in this
 project (`../raylib-miniscript tests3d.ms`).
 
-This is step 1 of the 3D plan: the engine on a 3D tensor-product grid, still with the
-exact banded solver, which is affordable only for small devices. It is the reference that
-faster 3D solvers (step 2) will be checked against.
+Step 1 of the 3D plan put the engine on a 3D tensor-product grid, with the exact banded
+solver. Step 2 added sparse solvers (Accelerate sparse LU, and GMRES with tiles for
+large devices; see `bench/README.md`) and column meshes: x-y rectangles of any size,
+each a stack of the same z rows, so the mesh is fine only near feature edges.
 
 - `semi3d.ms`: `Device3`, a 3D device: `make(hx, hy, hz)` (x across, y back, z down; cell
   `(ix*Ny + iy)*Nz + iz`), `paint` boxes, `build`; then `solveDC`, `step`, `setFloating`,
   `terminalCurrent`, `nodeCharge` and the rest, as for a native semi2d device.
   `currentDensity` returns [Jx, Jy, Jz]. `extrude(d2, hy)` makes a 3D device from a 2D
   one; `slice` cuts a field along one axis. There is no script engine in 3D.
+- `semi3d.ColumnDevice`: a 3D device on a column mesh: `make(columns, hz)` with columns
+  `[x0, y0, wx, wy]` (cell `k*Nz + iz`), `paint`, `build`, `columnAt`, `cellAt`,
+  `columnsAlong`; otherwise as `Device3`.
 - `design3d.ms`: 3D designs on a coarse grid of square design cells (a layer stack, as in
-  `design2d.ms`, crossed with columns and rows), and the mesher: `design2d`'s rules applied
-  to x, y and z. `extrude(design2d, rows)`; `designMOSFET(kind, L, W)`: a MOSFET whose
+  `design2d.ms`, crossed with columns and rows), and two meshers. `mesh`: a tensor grid,
+  `design2d`'s rules applied to x, y and z. `meshColumns`: a column mesh (below). `extrude(design2d, rows)`; `designMOSFET(kind, L, W)`: a MOSFET whose
   wells, contacts and gate run W in y, with body silicon beyond the channel's side edges.
-- `tests3d.ms`: the tests below.
+- `tests3d.ms`: the tests below. `tests_columns.ms`: column meshes (below).
 - `dumpjac.ms`: writes Newton Jacobians from 3D devices for the solver benchmark in
   `bench/` (see `bench/README.md`).
+- `scale3d.ms`: cost against device size, on arrays of 3D CMOS inverters
+  (`design3d.designInverterArray`): DC, then an input ramp. `--columns` uses the column
+  mesh; `--dump` writes Jacobians for `bench/`.
 - `view3d.ms`: slice viewer for a 3D NMOS: plan view (x-y) at one depth, and sections
   along (x-z) and across (y-z) the channel; click a panel to move the other slices there.
-  Gate and drain controls, fields as in `view2d.ms`.
-  `view3d.ms --shot out.png [field] [Vg] [Vd] [W]` saves a screenshot.
+  Gate and drain controls, fields as in `view2d.ms`. M switches between the column and
+  tensor meshes, G shows mesh lines.
+  `view3d.ms --shot out.png [field] [Vg] [Vd] [W] [columns|tensor]` saves a screenshot.
 
 ## What changed in the engine
 
@@ -36,6 +44,34 @@ path, and its tests (`tests_native`, `tests_cmos`, `tests_ring` in `../proto2d/`
 unchanged.
 
 The Newton half-bandwidth is 3 x Ny x Nz, and the strip solver needed no change.
+
+## Column meshes (`design3d.meshColumns`)
+
+A tensor grid carries every fine plane across the whole device: on the 2x2 inverter array,
+10,900 x-y columns for about 4,700 design cells. `meshColumns` instead splits the design
+area into rectangles whose sides are the design unit times powers of 2 (0.5 to 8 LD):
+
+- a column covers only design cells alike in every layer;
+- its width is at most `hEdgeX + grow * d` (times `sizeSlack`, 1.3), where d is the
+  distance to the nearest feature edge across x, and likewise its depth in y; so columns
+  are fine only beside an edge, and only across it (thin slivers along a gate edge);
+- sides are within `maxAspect` (8) of each other, and neighbors across an edge within 2x.
+
+Every column has the same z rows as the tensor mesher would make. Where a face joins
+columns of different sizes, the engine splits it (two-point flux over each shared
+segment), which is exact for fields that vary normal to the face and first order
+otherwise.
+
+`tests_columns.ms` (about 50 s):
+
+1. A tensor grid given as columns reproduces the tensor engine to 1e-14.
+2. A resistor whose mesh halves partway along it: the same current, exactly.
+3. 3D NMOS, L = W = 8: 11.2k cells against 14.7k; Ion within 0.75%, Ioff within 4%.
+4. A 3D CMOS inverter, DC and an input ramp: 29.5k cells against 43.1k; output within
+   0.002 VT in DC and 0.15 VT after the ramp.
+
+On the 2x2 inverter array the column mesh has 137k cells against 230k, and a time step
+takes 2.5 s against 7.8 s (`scale3d.ms`; see `bench/README.md`).
 
 ## Tests (`tests3d.ms`)
 

@@ -11,9 +11,12 @@
 //        Right / Left drain voltage +/- 2 VT (Shift: 8)
 //        0            biases to zero
 //        W            channel width 4 / 8 LD
+//        M            mesh: columns (design3d.meshColumns) or tensor (design3d.mesh)
+//        G            show the mesh lines
 //        Z            sections: the top 8 LD (gate, oxide, channel) or the whole depth
 //
-//   view3d.ms --shot out.png [field] [Vg] [Vd] [W]   saves a screenshot and quits
+//   view3d.ms --shot out.png [field] [Vg] [Vd] [W] [columns|tensor]
+//       saves a screenshot and quits
 
 if env.MS_IMPORT_PATH.indexOf("proto2d") == null then
 	env.MS_IMPORT_PATH += ":$MS_SCRIPT_DIR/../proto2d:$MS_SCRIPT_DIR/../proto1d"
@@ -35,6 +38,7 @@ GRID = rgb(60, 64, 76)
 TEXT = rgb(220, 222, 228)
 DIM = rgb(140, 145, 158)
 MARK = rgb(255, 255, 255, 170)
+LINES = rgb(0, 0, 0, 70)
 
 //----------------------------------------------------------------------
 // Text (DejaVu Sans, found relative to this script)
@@ -116,6 +120,8 @@ state.vg = 0
 state.vd = 0
 state.status = ""
 state.zoom = true
+state.columns = true
+state.lines = false
 MESH = {"hmaxX": 2, "hmaxY": 2, "hEdgeY": 1}
 
 // index of the cell whose span holds position v
@@ -126,21 +132,61 @@ cellOf = function(cs, h, v)
 	return cs.len - 1
 end function
 
+// The device's columns [x0, y0, wx, wy]: column k holds cells k * Nz + iz.
+columnsOf = function(dev)
+	if dev.hasIndex("cols") then return dev.cols
+	out = []
+	for ix in range(0, dev.Nx - 1)
+		for iy in range(0, dev.Ny - 1)
+			out.push [dev.cx[ix] - dev.hx[ix] / 2, dev.cy[iy] - dev.hy[iy] / 2, dev.hx[ix], dev.hy[iy]]
+		end for
+	end for
+	return out
+end function
+
+// Columns crossing the line y = v (axis "y"; [x0, wx, k] by x0) or x = v
+// (axis "x"; [y0, wy, k] by y0).
+section = function(axis, v)
+	out = []
+	cols = state.cols
+	for k in cols.indexes
+		c = cols[k]
+		if axis == "y" then
+			if c[1] <= v and v < c[1] + c[3] then out.push [c[0], c[2], k]
+		else
+			if c[0] <= v and v < c[0] + c[2] then out.push [c[1], c[3], k]
+		end if
+	end for
+	out.sort 0
+	return out
+end function
+
 makeDevice = function
 	state.status = "building..."
 	if state.hasIndex("dev") then redraw
 	t0 = time
 	state.design = design3d.designMOSFET("n", 8, state.W)
-	dev = state.design.mesh(MESH)
+	if state.columns then
+		dev = state.design.meshColumns
+	else
+		dev = state.design.mesh(MESH)
+	end if
 	semisim.setSolver dev.handle, {"reuse": 0.5, "tol": 1e-6}
 	state.dev = dev
+	state.cols = columnsOf(dev)
 	state.vg = 0; state.vd = 0
 	// slices: middle of the channel in x and y, just under the gate oxide in z
-	state.ix = cellOf(dev.cx, dev.hx, dev.width / 2)
-	state.iy = cellOf(dev.cy, dev.hy, dev.length / 2)
+	if not state.hasIndex("x") then
+		state.x = dev.width / 2; state.y = dev.length / 2
+	end if
 	state.iz = cellOf(dev.cz, dev.hz, 1.5 + 0.2)
 	s = dev.size
-	state.status = dev.Nx + " x " + dev.Ny + " x " + dev.Nz + " cells (" + s.unknowns + " unknowns), built in " + round((time - t0) * 1000) + " ms"
+	if state.columns then
+		m = state.cols.len + " columns x " + dev.Nz
+	else
+		m = dev.Nx + " x " + dev.Ny + " x " + dev.Nz
+	end if
+	state.status = m + " = " + dev.N + " cells (" + s.unknowns + " unknowns), built in " + round((time - t0) * 1000) + " ms"
 	recolor
 end function
 
@@ -211,12 +257,13 @@ recolor = function
 end function
 
 //----------------------------------------------------------------------
-// Panels.  A panel shows a slice with axes u (across) and v (down); cellAt
-// maps (iu, iv) to a cell index.  Geometry is kept for mouse clicks.
+// Panels.  The plan view draws every column at the slice depth; a section
+// draws the columns its line crosses ([u0, w, k] each), each a stack of z
+// rows.  Geometry is kept for mouse clicks.
 
 panels = {}
 
-// Number of v cells shown, and the v extent, given an optional limit.
+// Number of z rows shown, and their extent, given an optional limit.
 visible = function(hv, vMax)
 	n = 0; v = 0
 	for h in hv
@@ -226,52 +273,58 @@ visible = function(hv, vMax)
 	return [n, v]
 end function
 
-drawPanel = function(key, px, py, scaleU, scaleV, hu, hv, vMax, cellAt, title, markU, markV)
-	dev = state.dev
-	vis = visible(hv, vMax)
-	nv = vis[0]
-	x = px
-	for iu in hu.indexes
-		w = hu[iu] * scaleU
+drawPlan = function(px, py, s, title)
+	dev = state.dev; Nz = dev.Nz; iz = state.iz
+	for k in state.cols.indexes
+		c = state.cols[k]
+		x = px + c[0] * s; y = py + c[1] * s
+		raylib.DrawRectangle floor(x), floor(y), ceil(c[2] * s + 0.5), ceil(c[3] * s + 0.5), state.colors[k * Nz + iz]
+		if state.lines then raylib.DrawRectangleLines floor(x), floor(y), ceil(c[2] * s), ceil(c[3] * s), LINES
+	end for
+	pw = dev.width * s; ph = dev.length * s
+	mx = px + state.x * s; my = py + state.y * s
+	raylib.DrawLineEx [mx, py], [mx, py + ph], 1, MARK
+	raylib.DrawLineEx [px, my], [px + pw, my], 1, MARK
+	raylib.DrawRectangleLines px, py, pw, ph, GRID
+	drawText title, px, py - 18, 14, TEXT
+	panels.plan = {"x": px, "y": py, "w": pw, "h": ph, "su": s}
+end function
+
+drawSection = function(key, px, py, su, sv, items, uLen, vMax, title, markU)
+	dev = state.dev; Nz = dev.Nz; hv = dev.hz
+	nv = visible(hv, vMax)[0]
+	for it in items
+		x = px + it[0] * su; w = it[1] * su
 		y = py
 		for iv in range(0, nv - 1)
-			h = hv[iv] * scaleV
-			raylib.DrawRectangle floor(x), floor(y), ceil(w + 0.5), ceil(h + 0.5), state.colors[cellAt(iu, iv)]
+			h = hv[iv] * sv
+			raylib.DrawRectangle floor(x), floor(y), ceil(w + 0.5), ceil(h + 0.5), state.colors[it[2] * Nz + iv]
+			if state.lines then raylib.DrawRectangleLines floor(x), floor(y), ceil(w), ceil(h), LINES
 			y += h
 		end for
-		x += w
 	end for
-	pw = 0
-	for h in hu
-		pw += h * scaleU
-	end for
+	pw = uLen * su
 	ph = 0
 	for iv in range(0, nv - 1)
-		ph += hv[iv] * scaleV
+		ph += hv[iv] * sv
 	end for
 	// where the other slices cut this one
-	if markU != null then
-		mx = px
-		for iu in range(0, markU - 1, 1)
-			mx += hu[iu] * scaleU
-		end for
-		mx += hu[markU] * scaleU / 2
-		raylib.DrawLineEx [mx, py], [mx, py + ph], 1, MARK
-	end if
-	if markV != null and markV < nv then
+	mx = px + markU * su
+	raylib.DrawLineEx [mx, py], [mx, py + ph], 1, MARK
+	if state.iz < nv then
 		my = py
-		for iv in range(0, markV - 1, 1)
-			my += hv[iv] * scaleV
+		for iv in range(0, state.iz - 1, 1)
+			my += hv[iv] * sv
 		end for
-		my += hv[markV] * scaleV / 2
+		my += hv[state.iz] * sv / 2
 		raylib.DrawLineEx [px, my], [px + pw, my], 1, MARK
 	end if
 	raylib.DrawRectangleLines px, py, pw, ph, GRID
 	drawText title, px, py - 18, 14, TEXT
-	panels[key] = {"x": px, "y": py, "w": pw, "h": ph, "hu": hu, "hv": hv[:nv], "su": scaleU, "sv": scaleV}
+	panels[key] = {"x": px, "y": py, "w": pw, "h": ph, "su": su, "sv": sv, "hv": hv[:nv]}
 end function
 
-// Cell index along h at panel offset t (pixels), at the given scale.
+// Row index along h at panel offset t (pixels), at the given scale.
 indexAt = function(h, s, t)
 	pos = 0
 	for i in h.indexes
@@ -285,15 +338,14 @@ click = function(mx, my)
 	for key in panels.indexes
 		p = panels[key]
 		if mx < p.x or mx > p.x + p.w or my < p.y or my > p.y + p.h then continue
-		iu = indexAt(p.hu, p.su, mx - p.x)
-		iv = indexAt(p.hv, p.sv, my - p.y)
+		u = (mx - p.x) / p.su
 		if key == "plan" then
-			state.ix = iu; state.iy = iv
-		else if key == "along" then
-			state.ix = iu; state.iz = iv
-		else
-			state.iy = iu; state.iz = iv
+			state.x = u; state.y = (my - p.y) / p.su
+			return true
 		end if
+		iv = indexAt(p.hv, p.sv, my - p.y)
+		if key == "along" then state.x = u else state.y = u
+		state.iz = iv
 		return true
 	end for
 	return false
@@ -301,8 +353,6 @@ end function
 
 drawSlices = function
 	dev = state.dev
-	Ny = dev.Ny; Nz = dev.Nz
-	ix = state.ix; iy = state.iy; iz = state.iz
 	zMax = null
 	if state.zoom then zMax = 8
 	// x scale fits the plan and the section along x in 760 px; y and z share it,
@@ -312,22 +362,12 @@ drawSlices = function
 	if dev.depth * zs > 360 then zs = 360 / dev.depth
 	if state.zoom then zs = 240 / 8
 	px = 30; py = 80
-	planCell = function(iu, iv)
-		return (iu * Ny + iv) * Nz + iz
-	end function
-	drawPanel "plan", px, py, s, s, dev.hx, dev.hy, null, @planCell,
-	  "plan (x-y) at depth " + fmt(dev.cz[iz]) + " LD", ix, iy
+	drawPlan px, py, s, "plan (x-y) at depth " + fmt(dev.cz[state.iz]) + " LD"
 	py2 = py + dev.length * s + 50
-	alongCell = function(iu, iv)
-		return (iu * Ny + iy) * Nz + iv
-	end function
-	drawPanel "along", px, py2, s, zs, dev.hx, dev.hz, zMax, @alongCell,
-	  "along the channel (x-z) at y = " + fmt(dev.cy[iy]) + " LD", ix, iz
-	acrossCell = function(iu, iv)
-		return (ix * Ny + iu) * Nz + iv
-	end function
-	drawPanel "across", px + 760 + 60, py2, s, zs, dev.hy, dev.hz, zMax, @acrossCell,
-	  "across (y-z) at x = " + fmt(dev.cx[ix]) + " LD", iy, iz
+	drawSection "along", px, py2, s, zs, section("y", state.y), dev.width, zMax,
+	  "along the channel (x-z) at y = " + fmt(state.y) + " LD", state.x
+	drawSection "across", px + 760 + 60, py2, s, zs, section("x", state.x), dev.length, zMax,
+	  "across (y-z) at x = " + fmt(state.x) + " LD", state.y
 	state.barY = py2 + panels.along.h + 24
 end function
 
@@ -355,7 +395,8 @@ drawInfo = function
 	drawText line, 30, 42, 16, TEXT
 	x = 850; y = 90
 	for k in ["1-5  field", "Up/Down  gate (Shift: 8)", "Right/Left  drain (Shift: 8)",
-	          "0  biases to zero", "W  width 4 / 8", "Z  zoom sections", "click a panel to move the slices"]
+	          "0  biases to zero", "W  width 4 / 8", "M  mesh: columns / tensor", "G  mesh lines",
+	          "Z  zoom sections", "click a panel to move the slices"]
 		drawText k, x, y, 14, DIM
 		y += 20
 	end for
@@ -384,6 +425,7 @@ if shot != null then
 	out = args[shot + 1]
 	rest = args[shot + 2:]
 	if rest.len > 3 then state.W = val(rest[3])
+	if rest.len > 4 then state.columns = rest[4] != "tensor"
 	makeDevice
 	if rest.len > 0 then state.field = FIELDS.indexOf(rest[0])
 	if rest.len > 1 then state.vg = val(rest[1])
@@ -420,6 +462,11 @@ while not raylib.WindowShouldClose
 	else if raylib.IsKeyPressed(raylib.KEY_W) then
 		if state.W == 8 then state.W = 4 else state.W = 8
 		makeDevice
+	else if raylib.IsKeyPressed(raylib.KEY_M) then
+		state.columns = not state.columns
+		makeDevice
+	else if raylib.IsKeyPressed(raylib.KEY_G) then
+		state.lines = not state.lines
 	else if raylib.IsKeyPressed(raylib.KEY_Z) then
 		state.zoom = not state.zoom
 	end if

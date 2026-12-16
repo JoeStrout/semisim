@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <map>
 #include <chrono>
 #include <thread>
 
@@ -55,13 +57,97 @@ void Neutral(double C, double ni, double& n, double& p) {
 
 Device::Device(const std::vector<double>& hx_, const std::vector<double>& hy_,
                const std::vector<double>& hz_, const Params& params_)
-	: Nx((int)hx_.size()), Ny((int)hy_.size()), Nz((int)hz_.size()),
-	  N((int)(hx_.size() * hy_.size() * hz_.size())), Nyz((int)(hy_.size() * hz_.size())),
-	  hx(hx_), hy(hy_), hz(hz_), params(params_) {
+	: Nz((int)hz_.size()), N((int)(hx_.size() * hy_.size() * hz_.size())), hz(hz_), params(params_) {
+	tensor = true;
+	Nx = (int)hx_.size(); Ny = (int)hy_.size(); Nyz = Ny * Nz;
+	hx = hx_; hy = hy_;
+	// columns k = ix*Ny + iy, and their links (+x, then +y), exactly so
+	double x = 0;
+	for (int ix = 0; ix < Nx; ix++) {
+		double y = 0;
+		for (int iy = 0; iy < Ny; iy++) {
+			columns.push_back({x, y, hx[ix], hy[iy]});
+			y += hy[iy];
+		}
+		x += hx[ix];
+	}
+	links.assign(columns.size(), {});
+	for (int ix = 0; ix < Nx; ix++) for (int iy = 0; iy < Ny; iy++) {
+		int k = ix * Ny + iy;
+		if (ix + 1 < Nx) links[k].push_back({k, k + Ny, hy[iy], hx[ix]/2, hx[ix+1]/2, 0});
+		if (iy + 1 < Ny) links[k].push_back({k, k + 1, hx[ix], hy[iy]/2, hy[iy+1]/2, 2});
+	}
+	graph = ColumnGraph::Tensor(Nx, Ny, Nz);
+	for (size_t k = 0; k < columns.size(); k++) {
+		graph.cx[k] = columns[k].x0 + columns[k].wx / 2;
+		graph.cy[k] = columns[k].y0 + columns[k].wy / 2;
+	}
 	mat.assign(N, Material::Vacuum);
 	doping.assign(N, 0);
 	cellName.assign(N, "");
 	workFn.assign(N, 0);
+}
+
+Device::Device(const std::vector<Column>& columns_, const std::vector<double>& hz_, const Params& params_)
+	: Nz((int)hz_.size()), N((int)(columns_.size() * hz_.size())), hz(hz_), columns(columns_), params(params_) {
+	FindLinks();
+	mat.assign(N, Material::Vacuum);
+	doping.assign(N, 0);
+	cellName.assign(N, "");
+	workFn.assign(N, 0);
+}
+
+// Columns touch where one's right (top) edge lies on another's left (bottom)
+// edge and their extents overlap.  Edge positions are matched exactly after
+// rounding to 2^-20 LD (meshers place them on dyadic fractions of the unit).
+void Device::FindLinks() {
+	int ncol = (int)columns.size();
+	links.assign(ncol, {});
+	graph = ColumnGraph();
+	graph.Nz = Nz;
+	graph.adj.assign(ncol, {});
+	for (const Column& c : columns) {
+		graph.cx.push_back(c.x0 + c.wx / 2);
+		graph.cy.push_back(c.y0 + c.wy / 2);
+	}
+	auto key = [](double v) { return (long long)std::llround(v * 1048576.0); };
+	for (int dir : {0, 2}) {
+		// edges[k] = (columns ending there, columns starting there)
+		std::map<long long, std::pair<std::vector<int>, std::vector<int>>> edges;
+		for (int k = 0; k < ncol; k++) {
+			const Column& c = columns[k];
+			double lo = dir == 0 ? c.x0 : c.y0, w = dir == 0 ? c.wx : c.wy;
+			edges[key(lo + w)].first.push_back(k);
+			edges[key(lo)].second.push_back(k);
+		}
+		auto start = [&](int k) { return dir == 0 ? columns[k].y0 : columns[k].x0; };
+		auto end = [&](int k) { return dir == 0 ? columns[k].y0 + columns[k].wy : columns[k].x0 + columns[k].wx; };
+		auto half = [&](int k) { return (dir == 0 ? columns[k].wx : columns[k].wy) / 2; };
+		for (auto& e : edges) {
+			std::vector<int>& A = e.second.first;
+			std::vector<int>& B = e.second.second;
+			if (A.empty() || B.empty()) continue;
+			auto byStart = [&](int a, int b) { return start(a) < start(b); };
+			std::sort(A.begin(), A.end(), byStart);
+			std::sort(B.begin(), B.end(), byStart);
+			size_t i = 0, j = 0;
+			while (i < A.size() && j < B.size()) {
+				int a = A[i], b = B[j];
+				double lo = std::max(start(a), start(b)), hi = std::min(end(a), end(b));
+				if (hi - lo > 1e-9) {
+					links[a].push_back({a, b, hi - lo, half(a), half(b), (uint8_t)dir});
+					graph.adj[a].push_back(b);
+					graph.adj[b].push_back(a);
+				}
+				if (end(a) < end(b)) i++; else j++;
+			}
+		}
+	}
+	for (auto& l : links) {
+		std::stable_sort(l.begin(), l.end(), [](const Link& p, const Link& q) {
+			return p.dir != q.dir ? p.dir < q.dir : p.b < q.b;
+		});
+	}
 }
 
 int Device::FindNode(const std::string& name) const {
@@ -93,18 +179,16 @@ bool Device::LabelMetal(std::string& error) {
 				}
 				name = cellName[c];
 			}
-			int ix, iy, iz;
-			CellCoords(c, ix, iy, iz);
-			const int nb[6][3] = {{ix-1, iy, iz}, {ix+1, iy, iz}, {ix, iy, iz-1}, {ix, iy, iz+1},
-			                      {ix, iy-1, iz}, {ix, iy+1, iz}};
-			for (const auto& q : nb) {
-				if (q[0] < 0 || q[0] >= Nx || q[1] < 0 || q[1] >= Ny || q[2] < 0 || q[2] >= Nz) continue;
-				int c2 = CellIndex(q[0], q[1], q[2]);
+			int col = c / Nz, iz = c % Nz;
+			auto visit = [&](int c2) {
 				if (mat[c2] == Material::Metal && comp[c2] < 0) {
 					comp[c2] = k;
 					stack.push_back(c2);
 				}
-			}
+			};
+			if (iz > 0) visit(c - 1);
+			if (iz + 1 < Nz) visit(c + 1);
+			for (int j : graph.adj[col]) visit(j * Nz + iz);
 		}
 		if (name.empty()) name = "metal" + std::to_string(k + 1);
 		names.push_back(name);
@@ -124,57 +208,53 @@ bool Device::Build(std::string& error) {
 	if (!LabelMetal(error)) return false;
 	eps.assign(N, 0); vol.assign(N, 0); si.assign(N, 0); metal.assign(N, 0);
 	for (int c = 0; c < N; c++) {
-		int ix, iy, iz;
-		CellCoords(c, ix, iy, iz);
+		const Column& col = columns[c / Nz];
 		si[c] = mat[c] == Material::Silicon;
 		metal[c] = mat[c] == Material::Metal;
 		eps[c] = Permittivity(mat[c]);
-		vol[c] = hx[ix] * hy[iy] * hz[iz];
+		vol[c] = col.wx * col.wy * hz[c % Nz];
 	}
 
-	// Faces, in cell order: x, z, then y (in 2D, with hy = {1}, exactly the
-	// 2D engine's faces and arithmetic)
+	// Faces, in cell order: +x links, +z, then +y links (on a tensor grid in
+	// 2D, with hy = {1}, exactly the 2D engine's faces and arithmetic)
 	faces.clear();
+	auto addFace = [&](int c, int c2, double A, double d1, double d2, int dir) {
+		if (metal[c] && metal[c2]) return;
+		Face f;
+		f.dir = (uint8_t)dir;
+		f.area = A;
+		f.n0 = f.p0 = f.off = 0;
+		if (metal[c] || metal[c2]) {
+			int a, m; double da;
+			if (metal[c]) { a = c2; m = c; da = d2; } else { a = c; m = c2; da = d1; }
+			f.a = a; f.b = -1;
+			f.T = A / (da / eps[a]);
+			f.CC = A / da;
+			f.act = si[a];
+			f.node = cellNode[m];
+			f.off = workFn[m];
+			if (si[a]) {
+				Neutral(doping[a], params.ni, f.n0, f.p0);
+				nodes[f.node].ohmic = true;
+			}
+		} else {
+			f.a = c; f.b = c2;
+			f.T = A / (d1 / eps[c] + d2 / eps[c2]);
+			f.CC = A / (d1 + d2);
+			f.act = si[c] && si[c2];
+			f.node = -1;
+		}
+		faces.push_back(f);
+	};
 	for (int c = 0; c < N; c++) {
-		int ix, iy, iz;
-		CellCoords(c, ix, iy, iz);
-		for (int dir = 0; dir < 3; dir++) {
-			int c2; double A, d1, d2;
-			if (dir == 0) {
-				if (ix + 1 >= Nx) continue;
-				c2 = c + Nyz; A = hz[iz] * hy[iy]; d1 = hx[ix]/2; d2 = hx[ix+1]/2;
-			} else if (dir == 1) {
-				if (iz + 1 >= Nz) continue;
-				c2 = c + 1; A = hx[ix] * hy[iy]; d1 = hz[iz]/2; d2 = hz[iz+1]/2;
-			} else {
-				if (iy + 1 >= Ny) continue;
-				c2 = c + Nz; A = hx[ix] * hz[iz]; d1 = hy[iy]/2; d2 = hy[iy+1]/2;
-			}
-			if (metal[c] && metal[c2]) continue;
-			Face f;
-			f.dir = (uint8_t)dir;
-			f.n0 = f.p0 = f.off = 0;
-			if (metal[c] || metal[c2]) {
-				int a, m; double da;
-				if (metal[c]) { a = c2; m = c; da = d2; } else { a = c; m = c2; da = d1; }
-				f.a = a; f.b = -1;
-				f.T = A / (da / eps[a]);
-				f.CC = A / da;
-				f.act = si[a];
-				f.node = cellNode[m];
-				f.off = workFn[m];
-				if (si[a]) {
-					Neutral(doping[a], params.ni, f.n0, f.p0);
-					nodes[f.node].ohmic = true;
-				}
-			} else {
-				f.a = c; f.b = c2;
-				f.T = A / (d1 / eps[c] + d2 / eps[c2]);
-				f.CC = A / (d1 + d2);
-				f.act = si[c] && si[c2];
-				f.node = -1;
-			}
-			faces.push_back(f);
+		int k = c / Nz, iz = c % Nz;
+		const Column& col = columns[k];
+		for (const Link& l : links[k]) {
+			if (l.dir == 0) addFace(c, l.b * Nz + iz, l.len * hz[iz], l.da, l.db, 0);
+		}
+		if (iz + 1 < Nz) addFace(c, c + 1, col.wx * col.wy, hz[iz]/2, hz[iz+1]/2, 1);
+		for (const Link& l : links[k]) {
+			if (l.dir == 2) addFace(c, l.b * Nz + iz, l.len * hz[iz], l.da, l.db, 2);
 		}
 	}
 
@@ -244,19 +324,24 @@ void Device::SetFloating(int k, double charge) {
 
 int Device::SolveEquilibrium(int maxIter, double tol) {
 	const double ni = params.ni;
+	const bool sparse = UseSparse();
+	SetupSparse();
 	BandLU<double> A;
-	A.Resize(N, Nyz, Nyz);
+	if (!sparse) A.Resize(N, Nyz, Nyz);
+	auto add = [&](long i, long j, double v) { if (sparse) spEq.Add(i, j, v); else A.Add(i, j, v); };
 	std::vector<double> R(N);
 	int it;
 	for (it = 1; it <= maxIter; it++) {
-		A.Clear();
+		if (sparse) spEq.Clear(); else A.Clear();
 		std::fill(R.begin(), R.end(), 0.0);
 		for (int c = 0; c < N; c++) {
-			if (metal[c]) { A.Add(c, c, 1); continue; }
+			if (metal[c]) { add(c, c, 1); continue; }
 			if (si[c]) {
 				double nn = ni * std::exp(phi[c]), pp = ni * std::exp(-phi[c]);
 				R[c] = (pp - nn + doping[c]) * vol[c];
-				A.Add(c, c, -(pp + nn) * vol[c]);
+				add(c, c, -(pp + nn) * vol[c]);
+			} else {
+				add(c, c, 0);
 			}
 		}
 		for (size_t f = 0; f < faces.size(); f++) {
@@ -265,15 +350,20 @@ int Device::SolveEquilibrium(int maxIter, double tol) {
 			if (b >= 0) {
 				double u = phi[b] - phi[a];
 				R[a] += t*u; R[b] -= t*u;
-				A.Add(a, a, -t); A.Add(a, b, t); A.Add(b, b, -t); A.Add(b, a, t);
+				add(a, a, -t); add(a, b, t); add(b, b, -t); add(b, a, t);
 			} else {
 				R[a] += t * (bphi[f] - phi[a]);
-				A.Add(a, a, -t);
+				add(a, a, -t);
 			}
 		}
 		for (int c = 0; c < N; c++) R[c] = -R[c];
-		if (A.Factor() >= 0) { message = "equilibrium solve: singular matrix"; return 0; }
-		A.Solve(R.data());
+		if (sparse) {
+			if (!spEq.Factor(N, nullptr)) { message = "equilibrium solve: singular matrix"; return 0; }
+			spEq.Solve({R.data()});
+		} else {
+			if (A.Factor() >= 0) { message = "equilibrium solve: singular matrix"; return 0; }
+			A.Solve(R.data());
+		}
 		double maxd = 0;
 		for (int c = 0; c < N; c++) maxd = std::max(maxd, std::fabs(R[c]));
 		double alpha = maxd > 1 ? 1 / maxd : 1;
@@ -284,6 +374,175 @@ int Device::SolveEquilibrium(int maxIter, double tol) {
 		if (si[c]) { n[c] = ni * std::exp(phi[c]); p[c] = ni * std::exp(-phi[c]); }
 	}
 	return it;
+}
+
+//----------------------------------------------------------------------
+// The tile solver's Newton step: GMRES on the whole bordered system
+//     [A B] [dx]   [R]        A: cells (scaled by the sparse solver)
+//     [C D] [dv] = [-G]       v: floating-node voltages
+// preconditioned by the tiles for A and, for the nodes, the Schur complement
+// S = D - C Y with Y = M^-1 B (M: the tile preconditioner), both from the last
+// refactorization.
+
+namespace {
+// A sparse vector: (index, value) pairs.
+typedef std::vector<std::pair<long, double>> SparseVec;
+SparseVec Sparsify(const std::vector<double>& v) {
+	SparseVec out;
+	for (long i = 0; i < (long)v.size(); i++) if (v[i] != 0) out.push_back({i, v[i]});
+	return out;
+}
+
+struct Bordered {
+	long n, M; int K;
+	const Csr* A;
+	const std::vector<SparseVec>* B;   // scaled columns
+	const std::vector<SparseVec>* C;   // scaled rows
+	const std::vector<double>* D;
+	void MatVec(const double* x, double* y) const {
+		A->MatVec(x, y);
+		const double* v = x + M;
+		for (int k = 0; k < K; k++) {
+			double vk = v[k];
+			if (vk != 0) for (auto& e : (*B)[k]) y[e.first] += e.second * vk;
+		}
+		for (int k = 0; k < K; k++) {
+			double s = 0;
+			for (auto& e : (*C)[k]) s += e.second * x[e.first];
+			for (int j = 0; j < K; j++) s += (*D)[k*K + j] * v[j];
+			y[M + k] = s;
+		}
+	}
+};
+
+// Solve the K x K system S x = b in place (Gaussian elimination, pivoting).
+bool DenseSolve(int K, std::vector<double> S, double* b) {
+	for (int col = 0; col < K; col++) {
+		int piv = col;
+		for (int r = col + 1; r < K; r++) if (std::fabs(S[r*K + col]) > std::fabs(S[piv*K + col])) piv = r;
+		if (S[piv*K + col] == 0) return false;
+		if (piv != col) {
+			for (int j = 0; j < K; j++) std::swap(S[col*K + j], S[piv*K + j]);
+			std::swap(b[col], b[piv]);
+		}
+		for (int r = col + 1; r < K; r++) {
+			double m = S[r*K + col] / S[col*K + col];
+			for (int j = col; j < K; j++) S[r*K + j] -= m * S[col*K + j];
+			b[r] -= m * b[col];
+		}
+	}
+	for (int r = K - 1; r >= 0; r--) {
+		double acc = b[r];
+		for (int j = r + 1; j < K; j++) acc -= S[r*K + j] * b[j];
+		b[r] = acc / S[r*K + r];
+	}
+	return true;
+}
+
+struct BorderedPre : Preconditioner {
+	long M; int K;
+	Preconditioner* tiles;
+	const std::vector<SparseVec>* Y;   // M^-1 B (scaled; nonzero near each node)
+	const std::vector<SparseVec>* C;   // C rows (scaled) when Y was made
+	const std::vector<double>* S;
+	bool ok = true;
+	void Apply(const double* r, double* z) override {
+		tiles->Apply(r, z);
+		if (K == 0) return;
+		std::vector<double> t(K);
+		for (int k = 0; k < K; k++) {
+			double s = r[M + k];
+			for (auto& e : (*C)[k]) s -= e.second * z[e.first];
+			t[k] = s;
+		}
+		if (!DenseSolve(K, *S, t.data())) ok = false;
+		for (int k = 0; k < K; k++) {
+			for (auto& e : (*Y)[k]) z[e.first] -= e.second * t[k];
+			z[M + k] = t[k];
+		}
+	}
+};
+}
+
+bool Device::TileStep(std::vector<std::vector<double>>& rhs, const std::vector<std::vector<double>>& Crow,
+                      const std::vector<double>& D, const std::vector<double>& G, std::vector<double>& dv,
+                      bool refactor, bool transient) {
+	(void)transient;
+	const long M = 3L * N;
+	const int K = (int)dv.size();
+	// unknowns scaled to dphi, dn/n, dp/p
+	std::vector<double> colScale(M, 1.0);
+	for (int c = 0; c < N; c++) {
+		if (si[c]) { colScale[3L*c+1] = n[c]; colScale[3L*c+2] = p[c]; }
+	}
+	double t0 = Now();
+	if (!refactor && (!factorsValid || !sp.Assemble(M, nullptr, true))) refactor = true;
+	std::vector<SparseVec> Bs(K), Cs(K);
+	for (int attempt = 0; attempt < 2; attempt++) {
+		if (refactor) {
+			sp.Assemble(M, colScale.data());
+			double t1 = Now();
+			tAssemble += t1 - t0;
+			if (!sp.Refactor()) { message = "Newton: singular tile"; return false; }
+			factorCount++; lastFactors++;
+			t0 = Now();
+			tFactor += t0 - t1;
+		}
+		const std::vector<double>& rs = sp.RowScale();
+		const std::vector<double>& cs = sp.ColScale();
+		for (int k = 0; k < K; k++) {
+			Bs[k].clear(); Cs[k].clear();
+			for (long i = 0; i < M; i++) {
+				if (rhs[1+k][i] != 0) Bs[k].push_back({i, rhs[1+k][i] * rs[i]});
+				if (Crow[k][i] != 0) Cs[k].push_back({i, Crow[k][i] * cs[i]});
+			}
+		}
+		if (refactor) {
+			// Y = M^-1 B and S = D - C Y, kept with the tile factors
+			tileY.assign(K, {});
+			std::vector<double> bk(M), yk(M);
+			for (int k = 0; k < K; k++) {
+				std::fill(bk.begin(), bk.end(), 0.0);
+				for (auto& e : Bs[k]) bk[e.first] = e.second;
+				sp.Pre().Apply(bk.data(), yk.data());
+				tileY[k] = Sparsify(yk);
+			}
+			tileC = Cs;
+			tileS = D;
+			std::fill(yk.begin(), yk.end(), 0.0);
+			for (int j = 0; j < K; j++) {
+				for (auto& e : tileY[j]) yk[e.first] = e.second;
+				for (int k = 0; k < K; k++) {
+					double s = 0;
+					for (auto& e : Cs[k]) s += e.second * yk[e.first];
+					tileS[k*K + j] -= s;
+				}
+				for (auto& e : tileY[j]) yk[e.first] = 0;
+			}
+			factorsValid = true;
+		}
+		Bordered op{M + K, M, K, &sp.Matrix(), &Bs, &Cs, &D};
+		BorderedPre pre;
+		pre.M = M; pre.K = K; pre.tiles = &sp.Pre(); pre.Y = &tileY; pre.C = &tileC; pre.S = &tileS;
+		std::vector<double> b(M + K), x(M + K);
+		for (long i = 0; i < M; i++) b[i] = rhs[0][i] * rs[i];
+		for (int k = 0; k < K; k++) b[M + k] = -G[k];
+		int it = Gmres(op, pre, b.data(), x.data(), params.linearTol);
+		sp.lastIterations = it;
+		if (it > 0) gmresTotal += it;
+		if (it < 0 || !pre.ok) {
+			if (refactor) { message = "Newton: GMRES did not converge"; tSolve += Now() - t0; return false; }
+			refactor = true;       // try again with fresh tile factors
+			continue;
+		}
+		if (refactor) tileIters0 = it;
+		else if (it > std::max(2 * tileIters0, tileIters0 + 10)) factorsValid = false;   // refactor next time
+		for (long i = 0; i < M; i++) rhs[0][i] = x[i] * cs[i];
+		for (int k = 0; k < K; k++) dv[k] = x[M + k];
+		tSolve += Now() - t0;
+		return true;
+	}
+	return false;
 }
 
 //----------------------------------------------------------------------
@@ -301,18 +560,24 @@ int Device::Newton(double dt, int maxIter, double tol) {
 	}
 	const int K = (int)fl.size();
 
-	const bool single = params.single;
-	const int P = ThreadsWanted();
-	if (single && sfKey != P) { sf.Setup(Nx, 3*Nyz, P); sfKey = P; factorsValid = false; }
-	if (!single && sdKey != P) { sd.Setup(Nx, 3*Nyz, P); sdKey = P; factorsValid = false; }
-	if (factSingle != single || factKey != P || factFl != fl) factorsValid = false;
+	const bool sparse = UseSparse();
+	const bool single = params.single && !sparse;
+	const int P = sparse ? 0 : ThreadsWanted();
+	if (sparse) SetupSparse();
+	else if (single && sfKey != P) { sf.Setup(Nx, 3*Nyz, P); sfKey = P; factorsValid = false; }
+	else if (!single && sdKey != P) { sd.Setup(Nx, 3*Nyz, P); sdKey = P; factorsValid = false; }
+	const int key = sparse ? -1 - params.linear : P;
+	const bool tiles = sparse && sp.UsesTiles();
+	if (factSingle != single || factKey != key || factFl != fl) factorsValid = false;
+	std::vector<double> colScale;
 	const bool reuse = params.reuse > 0;
 	// jac: assemble the Jacobian and factor it this iteration
 	bool jac = true;
 	bool dumping = false;
 	auto add = [&](long i, long j, double v) {
 		if (!jac) return;
-		if (single) sf.Add(i, j, (float)v); else sd.Add(i, j, v);
+		if (sparse) sp.Add(i, j, v);
+		else if (single) sf.Add(i, j, (float)v); else sd.Add(i, j, v);
 		if (dumping) dumpJ.push_back({(int)i, (int)j, v});
 	};
 
@@ -326,10 +591,14 @@ int Device::Newton(double dt, int maxIter, double tol) {
 	for (int it = 1; it <= maxIter; it++) {
 		double t0 = Now();
 		jac = !reuse || !factorsValid;
+		// tiles: a fresh Jacobian every iteration (for GMRES), and the kept
+		// tile factors as its preconditioner until GMRES slows down
+		const bool refactor = jac;
+		if (tiles) jac = true;
 		dumping = jac && dumpLeft > 0;
 		dumpJ.clear();
 		if (jac) {
-			if (single) sf.Clear(); else sd.Clear();
+			if (sparse) sp.Clear(); else if (single) sf.Clear(); else sd.Clear();
 			for (auto& v : rhs) std::fill(v.begin(), v.end(), 0.0);
 			for (auto& v : Crow) std::fill(v.begin(), v.end(), 0.0);
 			std::fill(D.begin(), D.end(), 0.0);
@@ -448,81 +717,102 @@ int Device::Newton(double dt, int maxIter, double tol) {
 		// the kept A^-1 B, C and D.
 		double t1 = Now();
 		tAssemble += t1 - t0;
-		if (jac) {
-			long bad = single ? sf.Factor() : sd.Factor();
-			if (bad >= 0) { message = "Newton: singular matrix"; factorsValid = false; return 0; }
-			factorCount++; lastFactors++;
-		}
-		t0 = Now(); tFactor += t0 - t1;
-		size_t nr = jac ? rhs.size() : 1;
-		if (single) {
-			rhsf.resize(nr);
-			std::vector<float*> ptrs;
-			for (size_t q = 0; q < nr; q++) {
-				rhsf[q].resize(M);
-				for (long i = 0; i < M; i++) rhsf[q][i] = (float)rhs[q][i];
-				ptrs.push_back(rhsf[q].data());
-			}
-			sf.Solve(ptrs);
-			for (size_t q = 0; q < nr; q++) {
-				for (long i = 0; i < M; i++) rhs[q][i] = rhsf[q][i];
-			}
-		} else {
-			std::vector<double*> ptrs;
-			for (size_t q = 0; q < nr; q++) ptrs.push_back(rhs[q].data());
-			sd.Solve(ptrs);
-		}
-		tSolve += Now() - t0;
-		if (jac && reuse) {
-			factorsValid = true; factSingle = single; factKey = P; factFl = fl;
-			factY.assign(rhs.begin() + 1, rhs.end());
-			factC = Crow;
-			factD = D;
-		}
-		const std::vector<std::vector<double>>& Cr = jac ? Crow : factC;
-		const std::vector<double>& DD = jac ? D : factD;
-		std::vector<double>& d = rhs[0];
 		std::vector<double> dv(K);
-		if (K > 0) {
-			// (D - C Y_B) dv = -G - C y_R, by Gaussian elimination with pivoting
-			std::vector<double> S(K * K), s(K);
-			for (int k = 0; k < K; k++) {
-				double acc = -G[k];
-				for (long i = 0; i < M; i++) acc -= Cr[k][i] * d[i];
-				s[k] = acc;
+		if (tiles) {
+			if (!TileStep(rhs, Crow, D, G, dv, refactor, transient)) { factorsValid = false; return 0; }
+			factSingle = false; factKey = key; factFl = fl;
+			t0 = Now();
+		} else {
+			if (jac) {
+				long bad;
+				if (sparse) {
+					// unknowns scaled to dphi, dn/n, dp/p
+					colScale.assign(M, 1.0);
+					for (int c = 0; c < N; c++) {
+						if (si[c]) { colScale[3L*c+1] = n[c]; colScale[3L*c+2] = p[c]; }
+					}
+					bad = sp.Factor(M, colScale.data()) ? -1 : 0;
+				} else {
+					bad = single ? sf.Factor() : sd.Factor();
+				}
+				if (bad >= 0) { message = "Newton: singular matrix"; factorsValid = false; return 0; }
+				factorCount++; lastFactors++;
+			}
+			t0 = Now(); tFactor += t0 - t1;
+			size_t nr = jac ? rhs.size() : 1;
+			if (sparse) {
+				std::vector<double*> ptrs;
+				for (size_t q = 0; q < nr; q++) ptrs.push_back(rhs[q].data());
+				if (!sp.Solve(ptrs)) message = "Newton: GMRES did not converge";
+			} else if (single) {
+				rhsf.resize(nr);
+				std::vector<float*> ptrs;
+				for (size_t q = 0; q < nr; q++) {
+					rhsf[q].resize(M);
+					for (long i = 0; i < M; i++) rhsf[q][i] = (float)rhs[q][i];
+					ptrs.push_back(rhsf[q].data());
+				}
+				sf.Solve(ptrs);
+				for (size_t q = 0; q < nr; q++) {
+					for (long i = 0; i < M; i++) rhs[q][i] = rhsf[q][i];
+				}
+			} else {
+				std::vector<double*> ptrs;
+				for (size_t q = 0; q < nr; q++) ptrs.push_back(rhs[q].data());
+				sd.Solve(ptrs);
+			}
+			tSolve += Now() - t0;
+			if (jac && reuse) {
+				factorsValid = true; factSingle = single; factKey = key; factFl = fl;
+				factY.assign(rhs.begin() + 1, rhs.end());
+				factC = Crow;
+				factD = D;
+			}
+			const std::vector<std::vector<double>>& Cr = jac ? Crow : factC;
+			const std::vector<double>& DD = jac ? D : factD;
+			std::vector<double>& d = rhs[0];
+			if (K > 0) {
+				// (D - C Y_B) dv = -G - C y_R, by Gaussian elimination with pivoting
+				std::vector<double> S(K * K), s(K);
+				for (int k = 0; k < K; k++) {
+					double acc = -G[k];
+					for (long i = 0; i < M; i++) acc -= Cr[k][i] * d[i];
+					s[k] = acc;
+					for (int j = 0; j < K; j++) {
+						double sum = DD[k*K + j];
+						const std::vector<double>& yj = jac ? rhs[1+j] : factY[j];
+						for (long i = 0; i < M; i++) sum -= Cr[k][i] * yj[i];
+						S[k*K + j] = sum;
+					}
+				}
+				for (int col = 0; col < K; col++) {
+					int piv = col;
+					for (int r = col + 1; r < K; r++) {
+						if (std::fabs(S[r*K + col]) > std::fabs(S[piv*K + col])) piv = r;
+					}
+					if (S[piv*K + col] == 0) { message = "Newton: singular node system"; factorsValid = false; return 0; }
+					if (piv != col) {
+						for (int j = 0; j < K; j++) std::swap(S[col*K + j], S[piv*K + j]);
+						std::swap(s[col], s[piv]);
+					}
+					for (int r = col + 1; r < K; r++) {
+						double m = S[r*K + col] / S[col*K + col];
+						for (int j = col; j < K; j++) S[r*K + j] -= m * S[col*K + j];
+						s[r] -= m * s[col];
+					}
+				}
+				for (int r = K - 1; r >= 0; r--) {
+					double acc = s[r];
+					for (int j = r + 1; j < K; j++) acc -= S[r*K + j] * dv[j];
+					dv[r] = acc / S[r*K + r];
+				}
 				for (int j = 0; j < K; j++) {
-					double sum = DD[k*K + j];
 					const std::vector<double>& yj = jac ? rhs[1+j] : factY[j];
-					for (long i = 0; i < M; i++) sum -= Cr[k][i] * yj[i];
-					S[k*K + j] = sum;
+					for (long i = 0; i < M; i++) d[i] -= yj[i] * dv[j];
 				}
-			}
-			for (int col = 0; col < K; col++) {
-				int piv = col;
-				for (int r = col + 1; r < K; r++) {
-					if (std::fabs(S[r*K + col]) > std::fabs(S[piv*K + col])) piv = r;
-				}
-				if (S[piv*K + col] == 0) { message = "Newton: singular node system"; factorsValid = false; return 0; }
-				if (piv != col) {
-					for (int j = 0; j < K; j++) std::swap(S[col*K + j], S[piv*K + j]);
-					std::swap(s[col], s[piv]);
-				}
-				for (int r = col + 1; r < K; r++) {
-					double m = S[r*K + col] / S[col*K + col];
-					for (int j = col; j < K; j++) S[r*K + j] -= m * S[col*K + j];
-					s[r] -= m * s[col];
-				}
-			}
-			for (int r = K - 1; r >= 0; r--) {
-				double acc = s[r];
-				for (int j = r + 1; j < K; j++) acc -= S[r*K + j] * dv[j];
-				dv[r] = acc / S[r*K + r];
-			}
-			for (int j = 0; j < K; j++) {
-				const std::vector<double>& yj = jac ? rhs[1+j] : factY[j];
-				for (long i = 0; i < M; i++) d[i] -= yj[i] * dv[j];
 			}
 		}
+		std::vector<double>& d = rhs[0];
 
 		// damped update: potential steps of at most 1 VT; densities may fall by
 		// at most a factor of 10 per iteration
@@ -547,6 +837,7 @@ int Device::Newton(double dt, int maxIter, double tol) {
 		lastIterations = it;
 		iterCount++;
 		if (!(maxPhi == maxPhi) || !(maxRel == maxRel)) { message = "Newton: NaN"; factorsValid = false; return 0; }
+		if (std::getenv("SEMISIM_TRACE")) std::fprintf(stderr, "newton %d: dphi %.3g rel %.3g alpha %.3g gmres %d%s\n", it, maxPhi, maxRel, alpha, sp.lastIterations, tiles && refactor ? " (refactor)" : "");
 		if (maxPhi < tol && maxRel < tol) return it;
 		// With kept factors, refactor when the step stops shrinking fast enough.
 		double step = std::max(maxPhi, maxRel);
@@ -565,7 +856,7 @@ void Device::DumpJacobian(const std::vector<double>& R) {
 	std::string path = dumpPath + "_" + std::to_string(dumpIndex++) + ".bin";
 	FILE* fp = std::fopen(path.c_str(), "wb");
 	if (!fp) return;
-	int32_t hdr[4] = {Nx, Ny, Nz, 0};
+	int32_t hdr[4] = {tensor ? Nx : (int)columns.size(), tensor ? Ny : 1, Nz, 0};
 	for (const Node& nd : nodes) if (nd.floating) hdr[3]++;
 	int64_t sz[2] = {(int64_t)R.size(), (int64_t)dumpJ.size()};
 	std::fwrite(hdr, sizeof hdr, 1, fp);
@@ -639,6 +930,7 @@ static bool SchurSolve(int K, long M, std::vector<double>& x, std::vector<double
 }
 
 int Device::Gummel(double dt, int maxIter, double tol) {
+	if (!tensor) { message = "Gummel: needs a tensor-product grid"; return 0; }
 	if (tol <= 0) tol = params.tol;
 	if (maxIter <= 0) maxIter = params.gummelMax;
 	const bool transient = dt > 0;
@@ -881,13 +1173,16 @@ bool Device::SolveDC(const std::vector<int>& which, const std::vector<double>& v
 	double frac = 0, step = 1;
 	if (dmax > maxStep) step = maxStep / dmax;
 	newtonTotal = 0;
+	predDt = 0;                  // the predictor extrapolates along the continuation
 	while (true) {
 		double tryF = std::min(frac + step, 1.0);
 		for (size_t i = 0; i < drv.size(); i++) nodes[drv[i]].v = start[i] + tryF * (target[i] - start[i]);
 		UpdateBoundary();
 		Snapshot snap = Save();
+		Predict(tryF - frac);
 		int it = Solve(0);
 		if (it) {
+			RecordChange(snap, tryF - frac);
 			frac = tryF;
 			newtonTotal += it;
 			if (frac >= 1) break;
@@ -907,13 +1202,48 @@ bool Device::SolveDC(const std::vector<int>& which, const std::vector<double>& v
 		}
 	}
 	lastDt = 0;
+	predDt = 0;
 	SaveOld();
 	return true;
 }
 
+// Start a step of dt from the last step's changes, extrapolated.
+void Device::Predict(double dt) {
+	if (!params.predict || predDt <= 0 || predPhi.size() != (size_t)N) return;
+	double r = dt / predDt;
+	const double lim = std::log(10.0);
+	for (int c = 0; c < N; c++) {
+		if (metal[c]) continue;
+		phi[c] += r * predPhi[c];
+		if (!si[c]) continue;
+		n[c] *= std::exp(std::max(-lim, std::min(lim, r * predLn[c])));
+		p[c] *= std::exp(std::max(-lim, std::min(lim, r * predLp[c])));
+	}
+	bool any = false;
+	for (size_t k = 0; k < nodes.size(); k++) {
+		if (nodes[k].floating) { nodes[k].v += r * predV[k]; any = true; }
+	}
+	if (any) UpdateBoundary();
+}
+
+// Keep the change from state s to now, over a step h, for Predict.
+void Device::RecordChange(const Snapshot& s, double h) {
+	if (!params.predict) return;
+	predPhi.assign(N, 0); predLn.assign(N, 0); predLp.assign(N, 0);
+	for (int c = 0; c < N; c++) {
+		predPhi[c] = phi[c] - s.phi[c];
+		if (si[c]) { predLn[c] = std::log(n[c] / s.n[c]); predLp[c] = std::log(p[c] / s.p[c]); }
+	}
+	predV.assign(nodes.size(), 0);
+	for (size_t k = 0; k < nodes.size(); k++) predV[k] = nodes[k].v - s.v[k];
+	predDt = h;
+}
+
 bool Device::Step(double dt, int depth) {
 	Snapshot snap = Save();
+	Predict(dt);
 	if (Solve(dt)) {
+		RecordChange(snap, dt);
 		stepStartPhi = phiOld;
 		stepStartBphi = bphiOld;
 		SaveOld();
@@ -977,18 +1307,14 @@ void Device::CurrentDensity(char carrier, std::vector<double>& jx, std::vector<d
 		double J = 0;
 		if (carrier != 'p') J -= cn * (n[a]*Bern(-u) - nB*Bern(u));
 		if (carrier != 'n') J += cp * (p[a]*Bern(u) - pB*Bern(-u));
-		int ix, iy, iz;
-		CellCoords(a, ix, iy, iz);
+		J /= F.area;
 		if (F.dir == 0) {
-			J /= hz[iz] * hy[iy];
 			jx[a] += J; wx[a]++;
 			if (b >= 0) { jx[b] += J; wx[b]++; }
 		} else if (F.dir == 1) {
-			J /= hx[ix] * hy[iy];
 			jz[a] += J; wz[a]++;
 			if (b >= 0) { jz[b] += J; wz[b]++; }
 		} else {
-			J /= hx[ix] * hz[iz];
 			jy[a] += J; wy[a]++;
 			if (b >= 0) { jy[b] += J; wy[b]++; }
 		}

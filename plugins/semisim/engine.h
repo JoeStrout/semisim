@@ -11,13 +11,23 @@
 //  in Debye lengths, permittivity relative to silicon, D = mu, time in
 //  LD^2 / (mu0 VT).  Poisson:  -div(eps grad phi) = p - n + C.
 //
-//  Grid: Nx columns of widths hx (x), Ny of depths hy (y, into the page of a
-//  2D slice), Nz rows of heights hz (z, down); cell c = (ix*Ny + iy)*Nz + iz,
-//  so a grid "column" (one ix) is a y-z plane of Ny*Nz cells.  Newton
-//  unknowns 3c + 0, 1, 2 = phi, n, p of cell c, so the Jacobian is banded
-//  with half-bandwidth about 3*Ny*Nz: fine in 2D, affordable in 3D only for
-//  small devices (an exact reference for faster 3D solvers).  Floating-node voltages are extra
-//  unknowns, eliminated around the banded part with a Schur complement.
+//  Geometry: a set of columns, x-y rectangles of any sizes that tile the
+//  device, each a stack of the same Nz rows of heights hz (z, down); cell
+//  c = k*Nz + iz is row iz of column k.  Columns that touch along an edge are
+//  joined by lateral faces, one per row (a big column beside two small ones
+//  has two, one with each); faces use two-point fluxes between cell centers,
+//  which is exact across a size change only for fields that vary normal to
+//  it, so a mesher should change sizes where fields are smooth.
+//
+//  A tensor-product grid is the special case built by the (hx, hy, hz)
+//  constructor: Nx columns of widths hx (x) by Ny of depths hy (y, into the
+//  page of a 2D slice), column k = ix*Ny + iy, so c = (ix*Ny + iy)*Nz + iz.
+//  Only a tensor grid can use the banded solver: Newton unknowns 3c + 0, 1, 2
+//  = phi, n, p of cell c, so its Jacobian is banded with half-bandwidth
+//  about 3*Ny*Nz (fine in 2D; in 3D, sparse solvers take over: sparse.h).
+//  Floating-node voltages are extra unknowns, eliminated around the cells
+//  with a Schur complement (banded and sparse LU) or solved together with
+//  them (tiles).
 //
 //  The Newton systems are solved by exact LU in vertical strips on separate
 //  threads (strips.h).  Precision: state and residuals are double; linear
@@ -30,6 +40,7 @@
 #include <vector>
 #include "band.h"
 #include "strips.h"
+#include "sparse.h"
 
 namespace semisim {
 
@@ -59,6 +70,17 @@ struct Params {
 	int gummelInner = 1;   // Poisson Newton iterations per outer iteration
 	bool gummelRelax = false; // Poisson step with the carriers' conductivity (see Gummel)
 	double gummelDtDC = 1000; // its pseudo time step in DC with a floating ohmic node (0: none)
+	// Linear solver for Newton and equilibrium: 0 = automatic (banded in 2D;
+	// in 3D, sparse LU, or tiles above 50k cells); 1 = banded (strips.h);
+	// 2 = sparse (direct LU where available, else GMRES + ILU); 3 = GMRES +
+	// ILU; 4 = GMRES + tiles (sparse.h; where unavailable, GMRES + ILU).
+	int linear = 0;
+	double linearTol = 1e-8;  // GMRES relative residual (scaled system)
+	int tileSize = 24;        // tiles: columns per tile (at most), in x and y
+	// Time steps start from a prediction: the last step's changes (potential,
+	// log densities, floating-node voltages), scaled by the ratio of the steps.
+	bool predict = false;
+	int tileOverlap = 2;      // tiles: columns of overlap on each side
 };
 
 // An electrode: all metal with one name, plus unnamed conductors ("metalK").
@@ -76,10 +98,16 @@ double BernD(double x);
 // Neutral equilibrium densities for net doping C.
 void Neutral(double C, double ni, double& n, double& p);
 
+// A column: the x-y rectangle [x0, x0 + wx] x [y0, y0 + wy].
+struct Column { double x0, y0, wx, wy; };
+
 class Device {
 public:
+	// A tensor-product grid
 	Device(const std::vector<double>& hx, const std::vector<double>& hy,
 	       const std::vector<double>& hz, const Params& params);
+	// Columns of any sizes (they must tile a rectangle without overlapping)
+	Device(const std::vector<Column>& columns, const std::vector<double>& hz, const Params& params);
 	// A 2D slice of unit depth
 	Device(const std::vector<double>& hx, const std::vector<double>& hz, const Params& params)
 		: Device(hx, std::vector<double>{1.0}, hz, params) {}
@@ -94,10 +122,19 @@ public:
 	// with a message, if the geometry is invalid.
 	bool Build(std::string& error);
 
-	// Grid and parameters
-	int Nx, Ny, Nz, N;
-	int Nyz;                               // cells per grid column (Ny*Nz)
-	std::vector<double> hx, hy, hz;
+	// Geometry and parameters
+	int Nz, N;
+	std::vector<double> hz;
+	std::vector<Column> columns;
+	bool tensor = false;                   // a tensor-product grid (these are its sizes:)
+	int Nx = 0, Ny = 0, Nyz = 0;           // Nyz: cells per x position (Ny*Nz)
+	std::vector<double> hx, hy;
+	// Lateral neighbors: a link joins column a's +x (dir 0) or +y (dir 2) edge
+	// to column b, along a shared length len; da and db are the distances
+	// from the column centers to the shared edge.
+	struct Link { int a, b; double len, da, db; uint8_t dir; };
+	std::vector<std::vector<Link>> links;  // per column, the links from it (x, then y)
+	ColumnGraph graph;                     // column centers and neighbors (for tiles)
 	int CellIndex(int ix, int iy, int iz) const { return (ix*Ny + iy)*Nz + iz; }
 	void CellCoords(int c, int& ix, int& iy, int& iz) const { ix = c / Nyz; iy = (c % Nyz) / Nz; iz = c % Nz; }
 	Params params;
@@ -116,6 +153,7 @@ public:
 	int lastFactors = 0;                   // factorizations in the last Newton call
 	long iterCount = 0, factorCount = 0;   // Newton (or Gummel outer) iterations and factorizations (cumulative)
 	long linearCount = 0;                  // Gummel: scalar linear solves (cumulative)
+	long gmresTotal = 0;                   // GMRES iterations (cumulative)
 	// Seconds spent in Newton assembly, factorization and solves (cumulative)
 	double tAssemble = 0, tFactor = 0, tSolve = 0;
 	std::string message;                   // last warning or error
@@ -163,6 +201,7 @@ private:
 		double n0, p0;       // contact densities
 		double off;          // gate work-function offset
 		uint8_t dir;         // 0: x face, 1: z face, 2: y face
+		double area;
 	};
 	std::vector<Face> faces;
 	std::vector<double> eps, vol, bphi;
@@ -171,16 +210,25 @@ private:
 	// Saved at the start of each step
 	std::vector<double> phiOld, nOld, pOld, bphiOld, qOld;
 	std::vector<double> stepStartPhi, stepStartBphi;
+	// The last step's changes, for the predictor (valid while predDt > 0)
+	std::vector<double> predPhi, predLn, predLp, predV;
+	double predDt = 0;
+	void Predict(double dt);
+	struct Snapshot;
+	void RecordChange(const Snapshot& s, double h);
 
 	struct Snapshot { std::vector<double> phi, n, p, v; };
 	Snapshot Save() const;
 	void Restore(const Snapshot& s);
 
 	bool LabelMetal(std::string& error);
+	void FindLinks();                      // links and graph, from the columns
 	void UpdateBoundary();
 	void SaveOld();
 	int SolveEquilibrium(int maxIter = 100, double tol = 1e-11);
 
+	// Newton's sparse solver, and equilibrium's
+	SparseSystem sp, spEq;
 	// Newton's linear solvers (double and float), set up for a strip count
 	StripSolver<double> sd;
 	StripSolver<float> sf;
@@ -196,9 +244,42 @@ private:
 	struct Triplet { int i, j; double v; };
 	std::vector<Triplet> dumpJ;
 	void DumpJacobian(const std::vector<double>& R);
+	// The tile solver's Newton step (engine.cpp), and what it keeps with the
+	// tile factors
+	bool TileStep(std::vector<std::vector<double>>& rhs, const std::vector<std::vector<double>>& Crow,
+	              const std::vector<double>& D, const std::vector<double>& G, std::vector<double>& dv,
+	              bool refactor, bool transient);
+	std::vector<std::vector<std::pair<long, double>>> tileY, tileC;   // sparse
+	std::vector<double> tileS;
+	int tileIters0 = 0;
 public:
 	// Strips the Newton solver uses at present (after the first solve).
 	int StripCount() const { return params.single ? sf.StripCount() : sd.StripCount(); }
+	// True if Newton and equilibrium use the sparse solver (params.linear).
+	bool UseSparse() const {
+		if (!tensor) return true;
+		return params.linear == 0 ? Ny > 1 : params.linear >= 2;
+	}
+	// True if that sparse solver is direct LU (else GMRES).
+	bool SparseDirect() { SetupSparse(); return sp.UsesDirect(); }
+	bool SparseTiles() { SetupSparse(); return sp.UsesTiles(); }
+	int TileCount() const { return sp.TileCount(); }
+	int LastLinearIterations() const { return sp.lastIterations; }
+private:
+	void SetupSparse() {
+		int m = SparseSystem::Auto;
+		if (params.linear == 3) m = SparseSystem::Iterative;
+		if (params.linear == 4 || (params.linear == 0 && N > 50000)) m = SparseSystem::Tiles;
+		for (SparseSystem* s : {&sp, &spEq}) {
+			s->method = m;
+			s->tol = params.linearTol;
+			s->graph = &graph;
+			s->tileSize = params.tileSize; s->tileOverlap = params.tileOverlap;
+			if (m == SparseSystem::Tiles && !s->UsesTiles()) s->method = SparseSystem::Iterative;
+		}
+		sp.blockSize = 3; spEq.blockSize = 1;
+	}
+public:
 	int ThreadsWanted() const;
 };
 

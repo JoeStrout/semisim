@@ -109,6 +109,65 @@ Value DictNumber(ValueDict& d, const char* key, double dflt) {
 	return v.Type() == ValueType::Number ? v : Value(dflt);
 }
 
+// The engine parameters in an optional map (see create).
+static semisim::Params ReadParams(Value vp) {
+	semisim::Params params;
+	if (vp.Type() != ValueType::Map) return params;
+	ValueDict d = vp.GetDict();
+	params.ni = DictNumber(d, "ni", params.ni).DoubleValue();
+	params.mun = DictNumber(d, "mun", params.mun).DoubleValue();
+	params.mup = DictNumber(d, "mup", params.mup).DoubleValue();
+	params.tau = DictNumber(d, "tau", params.tau).DoubleValue();
+	params.single = DictNumber(d, "single", 0).DoubleValue() != 0;
+	params.threads = (int)DictNumber(d, "threads", 0).DoubleValue();
+	params.tol = DictNumber(d, "tol", params.tol).DoubleValue();
+	params.reuse = DictNumber(d, "reuse", params.reuse).DoubleValue();
+	params.method = (int)DictNumber(d, "gummel", params.method).DoubleValue();
+	params.gummelMax = (int)DictNumber(d, "gummelMax", params.gummelMax).DoubleValue();
+	params.gummelInner = (int)DictNumber(d, "gummelInner", params.gummelInner).DoubleValue();
+	params.gummelRelax = DictNumber(d, "gummelRelax", params.gummelRelax ? 1 : 0).DoubleValue() != 0;
+	params.gummelDtDC = DictNumber(d, "gummelDtDC", params.gummelDtDC).DoubleValue();
+	params.linear = (int)DictNumber(d, "linear", params.linear).DoubleValue();
+	params.linearTol = DictNumber(d, "linearTol", params.linearTol).DoubleValue();
+	params.tileSize = (int)DictNumber(d, "tileSize", params.tileSize).DoubleValue();
+	params.tileOverlap = (int)DictNumber(d, "tileOverlap", params.tileOverlap).DoubleValue();
+	params.predict = DictNumber(d, "predict", 0).DoubleValue() != 0;
+	return params;
+}
+
+// Fill a new device's cells from the script's per-cell lists, build it, and
+// return its handle (or an error, deleting it).
+static IntrinsicResult FinishDevice(semisim::Device* dev, Context* context, const char* fn) {
+	long N = dev->N;
+	std::vector<double> doping, wf;
+	auto fail = [&](String msg) {
+		delete dev;
+		return IntrinsicResult(ErrorTypes::RuntimeError(String("semisim.") + String(fn) + String(": ") + msg));
+	};
+	if (!ReadNumbers(context->GetVar("doping"), doping, N)) return fail("doping must be a list of numbers, one per cell");
+	if (!ReadNumbers(context->GetVar("workFn"), wf, N)) return fail("workFn must be a list of numbers, one per cell");
+	Value vm = context->GetVar("mat"), vn = context->GetVar("names");
+	if (vm.Type() != ValueType::List || vm.GetList().Count() != N)
+		return fail("mat must be a list of material names, one per cell");
+	if (vn.Type() != ValueType::List || vn.GetList().Count() != N)
+		return fail("names must be a list (node name or null), one per cell");
+	ValueList ml = vm.GetList(), nl = vn.GetList();
+	for (long c = 0; c < N; c++) {
+		std::string mname = ml[c].ToString().c_str();
+		if (mname == "si") dev->mat[c] = semisim::Material::Silicon;
+		else if (mname == "ox") dev->mat[c] = semisim::Material::Oxide;
+		else if (mname == "vac") dev->mat[c] = semisim::Material::Vacuum;
+		else if (mname == "metal") dev->mat[c] = semisim::Material::Metal;
+		else return fail(String("unknown material ") + ml[c].ToString());
+		dev->doping[c] = doping[c];
+		dev->workFn[c] = wf[c];
+		if (!nl[c].IsNull()) dev->cellName[c] = nl[c].ToString().c_str();
+	}
+	std::string err;
+	if (!dev->Build(err)) return fail(String(err.c_str()));
+	return IntrinsicResult(Value::NewHandle(dev, &FreeDevice));
+}
+
 void FillDevice(ValueDict& m) {
 	Intrinsic f;
 
@@ -121,7 +180,7 @@ void FillDevice(ValueDict& m) {
 	f.AddParam("workFn");
 	f.AddParam("params", Value::Null);
 	f.set_Code(INTRINSIC_LAMBDA {
-		std::vector<double> hx, hy{1.0}, hz, doping, wf;
+		std::vector<double> hx, hy{1.0}, hz;
 		if (!ReadNumbers(context.GetVar("hx"), hx) || hx.empty())
 			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.create: hx must be a list of column widths"));
 		if (!ReadNumbers(context.GetVar("hz"), hz) || hz.empty())
@@ -132,62 +191,43 @@ void FillDevice(ValueDict& m) {
 			if (!vy.IsNull() && (!ReadNumbers(vy, hy) || hy.empty()))
 				return IntrinsicResult(ErrorTypes::RuntimeError("semisim.create: params.hy must be a list of depths"));
 		}
-		long N = (long)(hx.size() * hy.size() * hz.size());
-		if (!ReadNumbers(context.GetVar("doping"), doping, N))
-			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.create: doping must be a list of numbers, one per cell"));
-		if (!ReadNumbers(context.GetVar("workFn"), wf, N))
-			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.create: workFn must be a list of numbers, one per cell"));
-		Value vm = context.GetVar("mat"), vn = context.GetVar("names");
-		if (vm.Type() != ValueType::List || vm.GetList().Count() != N)
-			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.create: mat must be a list of material names, one per cell"));
-		if (vn.Type() != ValueType::List || vn.GetList().Count() != N)
-			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.create: names must be a list (node name or null), one per cell"));
-		semisim::Params params;
-		if (vp.Type() == ValueType::Map) {
-			ValueDict d = vp.GetDict();
-			params.ni = DictNumber(d, "ni", params.ni).DoubleValue();
-			params.mun = DictNumber(d, "mun", params.mun).DoubleValue();
-			params.mup = DictNumber(d, "mup", params.mup).DoubleValue();
-			params.tau = DictNumber(d, "tau", params.tau).DoubleValue();
-			params.single = DictNumber(d, "single", 0).DoubleValue() != 0;
-			params.threads = (int)DictNumber(d, "threads", 0).DoubleValue();
-			params.tol = DictNumber(d, "tol", params.tol).DoubleValue();
-			params.reuse = DictNumber(d, "reuse", params.reuse).DoubleValue();
-			params.method = (int)DictNumber(d, "gummel", params.method).DoubleValue();
-			params.gummelMax = (int)DictNumber(d, "gummelMax", params.gummelMax).DoubleValue();
-			params.gummelInner = (int)DictNumber(d, "gummelInner", params.gummelInner).DoubleValue();
-			params.gummelRelax = DictNumber(d, "gummelRelax", params.gummelRelax ? 1 : 0).DoubleValue() != 0;
-			params.gummelDtDC = DictNumber(d, "gummelDtDC", params.gummelDtDC).DoubleValue();
-		}
-		semisim::Device* dev = new semisim::Device(hx, hy, hz, params);
-		ValueList ml = vm.GetList(), nl = vn.GetList();
-		for (long c = 0; c < N; c++) {
-			std::string mname = ml[c].ToString().c_str();
-			if (mname == "si") dev->mat[c] = semisim::Material::Silicon;
-			else if (mname == "ox") dev->mat[c] = semisim::Material::Oxide;
-			else if (mname == "vac") dev->mat[c] = semisim::Material::Vacuum;
-			else if (mname == "metal") dev->mat[c] = semisim::Material::Metal;
-			else {
-				delete dev;
-				return IntrinsicResult(ErrorTypes::RuntimeError(String("semisim.create: unknown material ") + ml[c].ToString()));
-			}
-			dev->doping[c] = doping[c];
-			dev->workFn[c] = wf[c];
-			if (!nl[c].IsNull()) dev->cellName[c] = nl[c].ToString().c_str();
-		}
-		std::string err;
-		if (!dev->Build(err)) {
-			delete dev;
-			return IntrinsicResult(ErrorTypes::RuntimeError(String("semisim.create: ") + String(err.c_str())));
-		}
-		return IntrinsicResult(Value::NewHandle(dev, &FreeDevice));
+		return FinishDevice(new semisim::Device(hx, hy, hz, ReadParams(vp)), &context, "create");
 	});
 	m.SetValue("create", WithNote(f,
 		"Make a device: column widths hx, row heights hz, and per cell (c = (ix*Ny + iy)*Nz + iz) a material "
 		"(\"si\", \"ox\", \"vac\" or \"metal\"), net doping, node name (metal; null for none) and "
-		"work-function offset; params is an optional map of ni, mun, mup, tau, single, threads, tol, reuse (see setSolver), and hy: "
+		"work-function offset; params is an optional map of ni, mun, mup, tau, single, threads, tol, reuse, "
+		"linear, linearTol, tileSize, tileOverlap (see setSolver), and hy: "
 		"a list of depths (y) for a 3D device (default [1]: a 2D slice of unit depth).  Labels the metal "
 		"into nodes and solves equilibrium; returns the device"));
+
+	f = Intrinsic::Create("");
+	f.AddParam("columns");
+	f.AddParam("hz");
+	f.AddParam("mat");
+	f.AddParam("doping");
+	f.AddParam("names");
+	f.AddParam("workFn");
+	f.AddParam("params", Value::Null);
+	f.set_Code(INTRINSIC_LAMBDA {
+		std::vector<double> cv, hz;
+		if (!ReadNumbers(context.GetVar("columns"), cv) || cv.empty() || cv.size() % 4 != 0)
+			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.createColumns: columns must be a list of x0, y0, wx, wy for each column"));
+		if (!ReadNumbers(context.GetVar("hz"), hz) || hz.empty())
+			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.createColumns: hz must be a list of row heights"));
+		std::vector<semisim::Column> cols;
+		for (size_t i = 0; i < cv.size(); i += 4) {
+			if (!(cv[i+2] > 0) || !(cv[i+3] > 0))
+				return IntrinsicResult(ErrorTypes::RuntimeError("semisim.createColumns: column sizes must be positive"));
+			cols.push_back({cv[i], cv[i+1], cv[i+2], cv[i+3]});
+		}
+		return FinishDevice(new semisim::Device(cols, hz, ReadParams(context.GetVar("params"))), &context, "createColumns");
+	});
+	m.SetValue("createColumns", WithNote(f,
+		"Make a device on a column mesh: columns is a flat list of x0, y0, wx, wy (an x-y rectangle) for "
+		"each column; the columns tile a rectangle, of any sizes (neighbors are found from shared edges), "
+		"and each is a stack of rows of heights hz.  Cell c = k*Nz + iz is row iz of column k; mat, "
+		"doping, names, workFn and params as for create.  Uses the sparse solvers (see setSolver's linear)"));
 
 	f = Intrinsic::Create("");
 	f.AddParam("dev");
@@ -336,6 +376,10 @@ void FillDevice(ValueDict& m) {
 		d.SetValue("factorCount", Value((double)dev->factorCount));
 		d.SetValue("lastFactors", Value((double)dev->lastFactors));
 		d.SetValue("linearCount", Value((double)dev->linearCount));
+		d.SetValue("solver", String(!dev->UseSparse() ? "band" : dev->SparseDirect() ? "sparse LU" : dev->SparseTiles() ? "tiles" : "GMRES+ILU"));
+		d.SetValue("gmresIterations", Value((double)dev->LastLinearIterations()));
+		d.SetValue("tiles", Value((double)dev->TileCount()));
+		d.SetValue("gmresTotal", Value((double)dev->gmresTotal));
 		return IntrinsicResult(DynamicMap(d));
 	});
 	m.SetValue("status", WithNote(f,
@@ -344,7 +388,9 @@ void FillDevice(ValueDict& m) {
 		"(cumulative seconds in Newton assembly, factorization and solves), strips (strips "
 		"the Newton solver factors in parallel), iterCount and factorCount (cumulative Newton "
 		"iterations and factorizations) and lastFactors (factorizations in the last Newton call); "
-		"with Gummel, iterCount counts outer iterations and linearCount the scalar linear solves"));
+		"with Gummel, iterCount counts outer iterations and linearCount the scalar linear solves; "
+		"solver (\"band\", \"sparse LU\", \"tiles\" or \"GMRES+ILU\"), gmresIterations (in the last solve), "
+		"gmresTotal (cumulative, tiles) and tiles (the tile count)"));
 
 	f = Intrinsic::Create("");
 	f.AddParam("dev");
@@ -356,12 +402,12 @@ void FillDevice(ValueDict& m) {
 		dev->CurrentDensity(carrier == "n" ? 'n' : carrier == "p" ? 'p' : 'b', jx, jy, jz);
 		ValueList out;
 		out.Add(NumberList(jx));
-		if (dev->Ny > 1) out.Add(NumberList(jy));
+		if (!dev->tensor || dev->Ny > 1) out.Add(NumberList(jy));
 		out.Add(NumberList(jz));
 		return IntrinsicResult(DynamicList(out));
 	});
 	m.SetValue("currentDensity", WithNote(f,
-		"Conventional current density per cell, averaged from its faces, as [Jx, Jz] (2D) or [Jx, Jy, Jz] (Ny > 1); carrier is "
+		"Conventional current density per cell, averaged from its faces, as [Jx, Jz] (2D) or [Jx, Jy, Jz] (3D); carrier is "
 		"\"n\", \"p\" or \"both\""));
 
 	f = Intrinsic::Create("");
@@ -406,6 +452,11 @@ void FillDevice(ValueDict& m) {
 		p.gummelInner = (int)DictNumber(d, "gummelInner", p.gummelInner).DoubleValue();
 		p.gummelRelax = DictNumber(d, "gummelRelax", p.gummelRelax ? 1 : 0).DoubleValue() != 0;
 		p.gummelDtDC = DictNumber(d, "gummelDtDC", p.gummelDtDC).DoubleValue();
+		p.linear = (int)DictNumber(d, "linear", p.linear).DoubleValue();
+		p.linearTol = DictNumber(d, "linearTol", p.linearTol).DoubleValue();
+		p.tileSize = (int)DictNumber(d, "tileSize", p.tileSize).DoubleValue();
+		p.tileOverlap = (int)DictNumber(d, "tileOverlap", p.tileOverlap).DoubleValue();
+		p.predict = DictNumber(d, "predict", p.predict ? 1 : 0).DoubleValue() != 0;
 		Value vd = d.Lookup(Value(String("dumpPath")), Value::Null);
 		if (!vd.IsNull()) dev->dumpPath = vd.ToString().c_str();
 		dev->dumpLeft = (int)DictNumber(d, "dumpCount", dev->dumpLeft).DoubleValue();
@@ -420,7 +471,11 @@ void FillDevice(ValueDict& m) {
 		"of coupled Newton; tol then bounds each outer iteration's changes), gummelMax (outer "
 		"iterations allowed, default 400), gummelInner (Poisson Newton iterations per outer "
 		"iteration, default 1), gummelRelax (1: in transients, give Gummel's Poisson step the "
-		"carriers' conductivity, for steps much longer than the dielectric relaxation time); and, "
+		"carriers' conductivity, for steps much longer than the dielectric relaxation time), linear "
+		"(linear solver: 0 automatic (banded in 2D; in 3D sparse LU, or tiles above 50k cells), 1 banded, "
+		"2 sparse (direct LU where available, else GMRES + ILU), 3 GMRES + ILU, 4 GMRES + tiles), linearTol "
+		"(GMRES tolerance, default 1e-8), tileSize and tileOverlap (tile columns, default 24 and 2), "
+		"predict (1: start each time step from the last step's changes, extrapolated); and, "
 		"for solver experiments, dumpPath and dumpCount (write the next dumpCount Newton Jacobians "
 		"to dumpPath_K.bin)"));
 }
