@@ -243,22 +243,36 @@ designMOSFET = function(kind="n", L=16, unit=1, tox=0.5)
 	return d
 end function
 
+// An inverter's layout, from its left edge: NMOS (source on the left), a gap,
+// the N-well holding the PMOS (source on the right) and its VDD tap.
+inverterLayout = function(L, unit, gap)
+	lay = {"margin": 2, "well": 8}
+	lay.inset = ceil(1 / unit - 1e-9) * unit
+	lay.tap = 4; if 2 * lay.inset + unit > lay.tap then lay.tap = 2 * lay.inset + unit
+	lay.xn = lay.margin
+	lay.xw = lay.xn + lay.well + L + lay.well + gap
+	lay.xp = lay.xw + gap
+	lay.xt = lay.xp + lay.well + L + lay.well + 2
+	lay.width = lay.xt + lay.tap + lay.margin
+	return lay
+end function
+
+// Paint an inverter (layout lay) at x0, with gates on net inName and drains on
+// outName; the N-well runs to the layout's right edge.
+paintInverter = function(d, x0, L, lay, nwell, inName, outName)
+	d.paint x0 + lay.xw, x0 + lay.width, ["si1", "si2"], "si", nwell
+	paintMOSFET d, x0 + lay.xn, "n", L, "gnd", inName, outName, lay.well
+	paintMOSFET d, x0 + lay.xp, "p", L, outName, inName, "vdd", lay.well
+	xt = x0 + lay.xt
+	d.paint xt, xt + lay.tap, "si1", "si", PLUS
+	d.paint xt + lay.inset, xt + lay.tap - lay.inset, ["top", "gox"], "metal", 0, "vdd"
+end function
+
 designInverter = function(L=12, unit=1, gap=10, nwell=3, wellDepth=14, tox=0.5)
-	margin = 2; well = 8
-	inset = ceil(1 / unit - 1e-9) * unit
-	tap = 4; if 2 * inset + unit > tap then tap = 2 * inset + unit
-	xn = margin
-	xw = xn + well + L + well + gap
-	xp = xw + gap
-	xt = xp + well + L + well + 2
-	width = xt + tap + margin
-	d = mosBase(width, -1, unit, tox, "gnd")
+	lay = inverterLayout(L, unit, gap)
+	d = mosBase(lay.width, -1, unit, tox, "gnd")
 	if wellDepth != JUNCTION + 10 then print "designInverter: the N-well depth is fixed by the layers (14)"
-	d.paint xw, width, ["si1", "si2"], "si", nwell
-	paintMOSFET d, xn, "n", L, "gnd", "in", "out", well
-	paintMOSFET d, xp, "p", L, "out", "in", "vdd", well
-	d.paint xt, xt + tap, "si1", "si", PLUS
-	d.paint xt + inset, xt + tap - inset, ["top", "gox"], "metal", 0, "vdd"
+	paintInverter d, 0, L, lay, nwell, "in", "out"
 	d.title = "CMOS inverter design, L = " + L + ", unit " + unit + " LD"
 	return d
 end function
@@ -267,5 +281,35 @@ end function
 meshInverter = function(design, opts=null)
 	d = design.mesh(opts)
 	if d != null then d.setFloating "out"
+	return d
+end function
+
+// A ring oscillator: an odd number of inverters side by side on one substrate,
+// stage k driving net "n(k+1)" from its input "nk", and the last stage driving
+// "n0".  Each N-well is followed by a gap of P substrate (the same gap as
+// between an NMOS and its N-well), so the next stage's NMOS source is not
+// punched through to VDD.  Nets are labels, as everywhere in a slice: the wires
+// between stages are ideal, so each stage's load is the next stage's gates
+// (and its own drains).
+designRing = function(stages=3, L=12, unit=1, gap=10, nwell=3, tox=0.5)
+	lay = inverterLayout(L, unit, gap)
+	pitch = lay.width + gap
+	d = mosBase(stages * pitch - gap, -1, unit, tox, "gnd")
+	for k in range(0, stages - 1)
+		paintInverter d, k * pitch, L, lay, nwell, "n" + k, "n" + ((k + 1) % stages)
+	end for
+	d.stages = stages
+	d.title = stages + "-stage ring oscillator design, L = " + L + ", unit " + unit + " LD"
+	return d
+end function
+
+// Mesh a ring design with all its stage nets floating.
+meshRing = function(design, opts=null)
+	d = design.mesh(opts)
+	if d == null then return null
+	for k in range(0, design.stages - 1)
+		d.setFloating "n" + k
+	end for
+	d.stages = design.stages
 	return d
 end function

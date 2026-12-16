@@ -52,9 +52,11 @@ void Neutral(double C, double ni, double& n, double& p) {
 //----------------------------------------------------------------------
 // Construction
 
-Device::Device(const std::vector<double>& hx_, const std::vector<double>& hz_, const Params& params_)
-	: Nx((int)hx_.size()), Nz((int)hz_.size()), N((int)(hx_.size() * hz_.size())),
-	  hx(hx_), hz(hz_), params(params_) {
+Device::Device(const std::vector<double>& hx_, const std::vector<double>& hy_,
+               const std::vector<double>& hz_, const Params& params_)
+	: Nx((int)hx_.size()), Ny((int)hy_.size()), Nz((int)hz_.size()),
+	  N((int)(hx_.size() * hy_.size() * hz_.size())), Nyz((int)(hy_.size() * hz_.size())),
+	  hx(hx_), hy(hy_), hz(hz_), params(params_) {
 	mat.assign(N, Material::Vacuum);
 	doping.assign(N, 0);
 	cellName.assign(N, "");
@@ -90,11 +92,13 @@ bool Device::LabelMetal(std::string& error) {
 				}
 				name = cellName[c];
 			}
-			int ix = c / Nz, iz = c % Nz;
-			const int nb[4][2] = {{ix-1, iz}, {ix+1, iz}, {ix, iz-1}, {ix, iz+1}};
+			int ix, iy, iz;
+			CellCoords(c, ix, iy, iz);
+			const int nb[6][3] = {{ix-1, iy, iz}, {ix+1, iy, iz}, {ix, iy, iz-1}, {ix, iy, iz+1},
+			                      {ix, iy-1, iz}, {ix, iy+1, iz}};
 			for (const auto& q : nb) {
-				if (q[0] < 0 || q[0] >= Nx || q[1] < 0 || q[1] >= Nz) continue;
-				int c2 = q[0] * Nz + q[1];
+				if (q[0] < 0 || q[0] >= Nx || q[1] < 0 || q[1] >= Ny || q[2] < 0 || q[2] >= Nz) continue;
+				int c2 = CellIndex(q[0], q[1], q[2]);
 				if (mat[c2] == Material::Metal && comp[c2] < 0) {
 					comp[c2] = k;
 					stack.push_back(c2);
@@ -119,24 +123,31 @@ bool Device::Build(std::string& error) {
 	if (!LabelMetal(error)) return false;
 	eps.assign(N, 0); vol.assign(N, 0); si.assign(N, 0); metal.assign(N, 0);
 	for (int c = 0; c < N; c++) {
-		int ix = c / Nz, iz = c % Nz;
+		int ix, iy, iz;
+		CellCoords(c, ix, iy, iz);
 		si[c] = mat[c] == Material::Silicon;
 		metal[c] = mat[c] == Material::Metal;
 		eps[c] = Permittivity(mat[c]);
-		vol[c] = hx[ix] * hz[iz];
+		vol[c] = hx[ix] * hy[iy] * hz[iz];
 	}
 
+	// Faces, in cell order: x, z, then y (in 2D, with hy = {1}, exactly the
+	// 2D engine's faces and arithmetic)
 	faces.clear();
 	for (int c = 0; c < N; c++) {
-		int ix = c / Nz, iz = c % Nz;
-		for (int dir = 0; dir < 2; dir++) {
+		int ix, iy, iz;
+		CellCoords(c, ix, iy, iz);
+		for (int dir = 0; dir < 3; dir++) {
 			int c2; double A, d1, d2;
 			if (dir == 0) {
 				if (ix + 1 >= Nx) continue;
-				c2 = c + Nz; A = hz[iz]; d1 = hx[ix]/2; d2 = hx[ix+1]/2;
-			} else {
+				c2 = c + Nyz; A = hz[iz] * hy[iy]; d1 = hx[ix]/2; d2 = hx[ix+1]/2;
+			} else if (dir == 1) {
 				if (iz + 1 >= Nz) continue;
-				c2 = c + 1; A = hx[ix]; d1 = hz[iz]/2; d2 = hz[iz+1]/2;
+				c2 = c + 1; A = hx[ix] * hy[iy]; d1 = hz[iz]/2; d2 = hz[iz+1]/2;
+			} else {
+				if (iy + 1 >= Ny) continue;
+				c2 = c + Nz; A = hx[ix] * hz[iz]; d1 = hy[iy]/2; d2 = hy[iy+1]/2;
 			}
 			if (metal[c] && metal[c2]) continue;
 			Face f;
@@ -233,7 +244,7 @@ void Device::SetFloating(int k, double charge) {
 int Device::SolveEquilibrium(int maxIter, double tol) {
 	const double ni = params.ni;
 	BandLU<double> A;
-	A.Resize(N, Nz, Nz);
+	A.Resize(N, Nyz, Nyz);
 	std::vector<double> R(N);
 	int it;
 	for (it = 1; it <= maxIter; it++) {
@@ -291,8 +302,8 @@ int Device::Newton(double dt, int maxIter, double tol) {
 
 	const bool single = params.single;
 	const int P = ThreadsWanted();
-	if (single && sfKey != P) { sf.Setup(Nx, 3*Nz, P); sfKey = P; factorsValid = false; }
-	if (!single && sdKey != P) { sd.Setup(Nx, 3*Nz, P); sdKey = P; factorsValid = false; }
+	if (single && sfKey != P) { sf.Setup(Nx, 3*Nyz, P); sfKey = P; factorsValid = false; }
+	if (!single && sdKey != P) { sd.Setup(Nx, 3*Nyz, P); sdKey = P; factorsValid = false; }
 	if (factSingle != single || factKey != P || factFl != fl) factorsValid = false;
 	const bool reuse = params.reuse > 0;
 	// jac: assemble the Jacobian and factor it this iteration
@@ -548,7 +559,7 @@ int Device::Newton(double dt, int maxIter, double tol) {
 //   2. electron continuity for n at the new phi (linear but for recombination,
 //      linearized about the present n, p);
 //   3. hole continuity for p, likewise, with the new n.
-// Each is a scalar banded system with half-bandwidth Nz (Newton's is 3 Nz),
+// Each is a scalar banded system with half-bandwidth Ny Nz (Newton's is 3 Ny Nz),
 // so a factorization costs about 1/27 of Newton's.  The floating-node charge
 // (or, for an ohmic node in DC, current) balance joins the Poisson solve, with
 // the contact currents' dependence on phi and v through the frozen
@@ -618,7 +629,7 @@ int Device::Gummel(double dt, int maxIter, double tol) {
 	factorsValid = false;   // Newton's kept factors do not survive a Gummel solve
 
 	BandLU<double> A;
-	A.Resize(N, Nz, Nz);
+	A.Resize(N, Nyz, Nyz);
 	std::vector<double> R(N), phiRef(N), nRef(N), pRef(N), phiStart(N), nStart(N), pStart(N), G(K), D(K*K), dv;
 	std::vector<std::vector<double>> Y(K, std::vector<double>(N)), C(K, std::vector<double>(N));
 	lastFactors = 0;
@@ -919,9 +930,10 @@ double Device::NodeCharge(int k) const {
 	return Q;
 }
 
-void Device::CurrentDensity(char carrier, std::vector<double>& jx, std::vector<double>& jz) const {
-	jx.assign(N, 0); jz.assign(N, 0);
-	std::vector<int> wx(N, 0), wz(N, 0);
+void Device::CurrentDensity(char carrier, std::vector<double>& jx, std::vector<double>& jy,
+                            std::vector<double>& jz) const {
+	jx.assign(N, 0); jy.assign(N, 0); jz.assign(N, 0);
+	std::vector<int> wx(N, 0), wy(N, 0), wz(N, 0);
 	for (size_t f = 0; f < faces.size(); f++) {
 		const Face& F = faces[f];
 		if (!F.act) continue;
@@ -933,19 +945,25 @@ void Device::CurrentDensity(char carrier, std::vector<double>& jx, std::vector<d
 		double J = 0;
 		if (carrier != 'p') J -= cn * (n[a]*Bern(-u) - nB*Bern(u));
 		if (carrier != 'n') J += cp * (p[a]*Bern(u) - pB*Bern(-u));
-		int ix = a / Nz, iz = a % Nz;
+		int ix, iy, iz;
+		CellCoords(a, ix, iy, iz);
 		if (F.dir == 0) {
-			J /= hz[iz];
+			J /= hz[iz] * hy[iy];
 			jx[a] += J; wx[a]++;
 			if (b >= 0) { jx[b] += J; wx[b]++; }
-		} else {
-			J /= hx[ix];
+		} else if (F.dir == 1) {
+			J /= hx[ix] * hy[iy];
 			jz[a] += J; wz[a]++;
 			if (b >= 0) { jz[b] += J; wz[b]++; }
+		} else {
+			J /= hx[ix] * hz[iz];
+			jy[a] += J; wy[a]++;
+			if (b >= 0) { jy[b] += J; wy[b]++; }
 		}
 	}
 	for (int c = 0; c < N; c++) {
 		if (wx[c]) jx[c] /= wx[c];
+		if (wy[c]) jy[c] /= wy[c];
 		if (wz[c]) jz[c] /= wz[c];
 	}
 }

@@ -1,18 +1,22 @@
 //
 //  plugins/semisim/engine.h
 //
-//  The C++ reference engine: a 2D drift-diffusion-Poisson device simulator on a
-//  rectangular grid (a vertical slice).  It is a port of proto2d/semi2d.ms,
-//  which stays as its float64 test oracle, and it has no MiniScript
+//  The C++ reference engine: a drift-diffusion-Poisson device simulator on a
+//  rectangular (tensor-product) grid, in 3D, or in 2D as a vertical slice of
+//  unit depth (Ny = 1, hy = {1}).  It is a port of proto2d/semi2d.ms, which
+//  stays as its float64 test oracle in 2D, and it has no MiniScript
 //  dependencies (plugin.cpp binds it).
 //
 //  Scaled units, as in the prototypes: potential in VT, density in N0, length
 //  in Debye lengths, permittivity relative to silicon, D = mu, time in
 //  LD^2 / (mu0 VT).  Poisson:  -div(eps grad phi) = p - n + C.
 //
-//  Grid: Nx columns of widths hx, Nz rows of heights hz; cell c = ix*Nz + iz.
-//  Newton unknowns 3c + 0, 1, 2 = phi, n, p of cell c, so the Jacobian is
-//  banded with half-bandwidth about 3*Nz.  Floating-node voltages are extra
+//  Grid: Nx columns of widths hx (x), Ny of depths hy (y, into the page of a
+//  2D slice), Nz rows of heights hz (z, down); cell c = (ix*Ny + iy)*Nz + iz,
+//  so a grid "column" (one ix) is a y-z plane of Ny*Nz cells.  Newton
+//  unknowns 3c + 0, 1, 2 = phi, n, p of cell c, so the Jacobian is banded
+//  with half-bandwidth about 3*Ny*Nz: fine in 2D, affordable in 3D only for
+//  small devices (an exact reference for faster 3D solvers).  Floating-node voltages are extra
 //  unknowns, eliminated around the banded part with a Schur complement.
 //
 //  The Newton systems are solved by exact LU in vertical strips on separate
@@ -74,7 +78,11 @@ void Neutral(double C, double ni, double& n, double& p);
 
 class Device {
 public:
-	Device(const std::vector<double>& hx, const std::vector<double>& hz, const Params& params);
+	Device(const std::vector<double>& hx, const std::vector<double>& hy,
+	       const std::vector<double>& hz, const Params& params);
+	// A 2D slice of unit depth
+	Device(const std::vector<double>& hx, const std::vector<double>& hz, const Params& params)
+		: Device(hx, std::vector<double>{1.0}, hz, params) {}
 
 	// Geometry, filled in before Build (all of size N).
 	std::vector<Material> mat;
@@ -87,8 +95,11 @@ public:
 	bool Build(std::string& error);
 
 	// Grid and parameters
-	int Nx, Nz, N;
-	std::vector<double> hx, hz;
+	int Nx, Ny, Nz, N;
+	int Nyz;                               // cells per grid column (Ny*Nz)
+	std::vector<double> hx, hy, hz;
+	int CellIndex(int ix, int iy, int iz) const { return (ix*Ny + iy)*Nz + iz; }
+	void CellCoords(int c, int& ix, int& iy, int& iz) const { ix = c / Nyz; iy = (c % Nyz) / Nz; iz = c % Nz; }
 	Params params;
 
 	// Nodes, and the conductors (lists of metal cells) that make them up
@@ -135,7 +146,8 @@ public:
 	double NodeCharge(int k) const;
 	// Conventional current density per cell, averaged from its faces.
 	// carrier: 'n', 'p' or 'b' (both).
-	void CurrentDensity(char carrier, std::vector<double>& jx, std::vector<double>& jz) const;
+	void CurrentDensity(char carrier, std::vector<double>& jx, std::vector<double>& jy,
+	                    std::vector<double>& jz) const;
 
 private:
 	struct Face {
@@ -146,7 +158,7 @@ private:
 		int node;            // metal node of a boundary face, else -1
 		double n0, p0;       // contact densities
 		double off;          // gate work-function offset
-		uint8_t dir;         // 0: x face, 1: z face
+		uint8_t dir;         // 0: x face, 1: z face, 2: y face
 	};
 	std::vector<Face> faces;
 	std::vector<double> eps, vol, bphi;

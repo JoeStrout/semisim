@@ -121,12 +121,18 @@ void FillDevice(ValueDict& m) {
 	f.AddParam("workFn");
 	f.AddParam("params", Value::Null);
 	f.set_Code(INTRINSIC_LAMBDA {
-		std::vector<double> hx, hz, doping, wf;
+		std::vector<double> hx, hy{1.0}, hz, doping, wf;
 		if (!ReadNumbers(context.GetVar("hx"), hx) || hx.empty())
 			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.create: hx must be a list of column widths"));
 		if (!ReadNumbers(context.GetVar("hz"), hz) || hz.empty())
 			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.create: hz must be a list of row heights"));
-		long N = (long)(hx.size() * hz.size());
+		Value vp = context.GetVar("params");
+		if (vp.Type() == ValueType::Map) {
+			Value vy = vp.GetDict().Lookup(Value(String("hy")), Value::Null);
+			if (!vy.IsNull() && (!ReadNumbers(vy, hy) || hy.empty()))
+				return IntrinsicResult(ErrorTypes::RuntimeError("semisim.create: params.hy must be a list of depths"));
+		}
+		long N = (long)(hx.size() * hy.size() * hz.size());
 		if (!ReadNumbers(context.GetVar("doping"), doping, N))
 			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.create: doping must be a list of numbers, one per cell"));
 		if (!ReadNumbers(context.GetVar("workFn"), wf, N))
@@ -137,7 +143,6 @@ void FillDevice(ValueDict& m) {
 		if (vn.Type() != ValueType::List || vn.GetList().Count() != N)
 			return IntrinsicResult(ErrorTypes::RuntimeError("semisim.create: names must be a list (node name or null), one per cell"));
 		semisim::Params params;
-		Value vp = context.GetVar("params");
 		if (vp.Type() == ValueType::Map) {
 			ValueDict d = vp.GetDict();
 			params.ni = DictNumber(d, "ni", params.ni).DoubleValue();
@@ -154,7 +159,7 @@ void FillDevice(ValueDict& m) {
 			params.gummelRelax = DictNumber(d, "gummelRelax", params.gummelRelax ? 1 : 0).DoubleValue() != 0;
 			params.gummelDtDC = DictNumber(d, "gummelDtDC", params.gummelDtDC).DoubleValue();
 		}
-		semisim::Device* dev = new semisim::Device(hx, hz, params);
+		semisim::Device* dev = new semisim::Device(hx, hy, hz, params);
 		ValueList ml = vm.GetList(), nl = vn.GetList();
 		for (long c = 0; c < N; c++) {
 			std::string mname = ml[c].ToString().c_str();
@@ -178,9 +183,10 @@ void FillDevice(ValueDict& m) {
 		return IntrinsicResult(Value::NewHandle(dev, &FreeDevice));
 	});
 	m.SetValue("create", WithNote(f,
-		"Make a device: column widths hx, row heights hz, and per cell (c = ix*Nz + iz) a material "
+		"Make a device: column widths hx, row heights hz, and per cell (c = (ix*Ny + iy)*Nz + iz) a material "
 		"(\"si\", \"ox\", \"vac\" or \"metal\"), net doping, node name (metal; null for none) and "
-		"work-function offset; params is an optional map of ni, mun, mup, tau, single, threads, tol, reuse (see setSolver).  Labels the metal "
+		"work-function offset; params is an optional map of ni, mun, mup, tau, single, threads, tol, reuse (see setSolver), and hy: "
+		"a list of depths (y) for a 3D device (default [1]: a 2D slice of unit depth).  Labels the metal "
 		"into nodes and solves equilibrium; returns the device"));
 
 	f = Intrinsic::Create("");
@@ -346,15 +352,16 @@ void FillDevice(ValueDict& m) {
 	f.set_Code(INTRINSIC_LAMBDA {
 		DEVICE_ARG("currentDensity")
 		std::string carrier = context.GetVar("carrier").ToString().c_str();
-		std::vector<double> jx, jz;
-		dev->CurrentDensity(carrier == "n" ? 'n' : carrier == "p" ? 'p' : 'b', jx, jz);
+		std::vector<double> jx, jy, jz;
+		dev->CurrentDensity(carrier == "n" ? 'n' : carrier == "p" ? 'p' : 'b', jx, jy, jz);
 		ValueList out;
 		out.Add(NumberList(jx));
+		if (dev->Ny > 1) out.Add(NumberList(jy));
 		out.Add(NumberList(jz));
 		return IntrinsicResult(DynamicList(out));
 	});
 	m.SetValue("currentDensity", WithNote(f,
-		"Conventional current density per cell, averaged from its faces, as [Jx, Jz]; carrier is "
+		"Conventional current density per cell, averaged from its faces, as [Jx, Jz] (2D) or [Jx, Jy, Jz] (Ny > 1); carrier is "
 		"\"n\", \"p\" or \"both\""));
 
 	f = Intrinsic::Create("");

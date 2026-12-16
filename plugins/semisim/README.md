@@ -19,8 +19,10 @@ these functions directly.
 
 ## The engine
 
-- Rectangular 2D grid (column widths, row heights); materials silicon, oxide, vacuum and
-  metal; net doping per cell.
+- Rectangular grid: 2D (column widths, row heights; a slice of unit depth), or 3D
+  (column widths, depths, row heights; a tensor-product grid). A 2D device is the 3D case
+  with one cell of depth 1, and computes exactly the same numbers. Materials silicon, oxide,
+  vacuum and metal; net doping per cell.
 - Metal is grouped into conductors by connectivity, and conductors into nodes by name.
   Nodes are driven or floating (KCL in DC if ohmic, fixed charge if not; charge balance in
   time steps).
@@ -38,7 +40,7 @@ these functions directly.
 
 | Function | Purpose |
 |---|---|
-| `create(hx, hz, mat, doping, names, workFn, params)` | Make a device from per-cell lists; labels metal, solves equilibrium; returns a handle |
+| `create(hx, hz, mat, doping, names, workFn, params)` | Make a device from per-cell lists (cell (ix*Ny + iy)*Nz + iz); labels metal, solves equilibrium; returns a handle. `params.hy`, a list of depths, makes it 3D |
 | `nodes(dev)` | List of node maps: name, v, floating, q0, ohmic |
 | `pieces(dev)` | Conductors, as lists of metal cell indexes |
 | `setNode(dev, name, v, floating, charge)` | Set a node's voltage, make it floating or driven |
@@ -47,7 +49,7 @@ these functions directly.
 | `current(dev, name, conductionOnly)` | Terminal current (with displacement current after a step) |
 | `charge(dev, name)` | Charge on a node's metal |
 | `fields(dev)` | Map of lists phi, n, p |
-| `currentDensity(dev, carrier)` | [Jx, Jz] per cell |
+| `currentDensity(dev, carrier)` | [Jx, Jz] per cell ([Jx, Jy, Jz] in 3D) |
 | `status(dev)` | time, lastDt, newtonTotal, lastIterations, message, solver timings, iteration and factorization counts (Gummel: outer iterations, scalar factorizations, linearCount) |
 | `setSingle(dev, single)` | float32 (1) or float64 (0) linear solves |
 | `setThreads(dev, threads)` | Strips (threads) for the Newton solver; 0: automatic (2) |

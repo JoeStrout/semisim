@@ -1,7 +1,7 @@
 # 2D prototype
 
 A vertical slice (cross-section) of the engine in `../notes/semiconductor_simulation_design.md`,
-used to validate milestones 5 (NMOS / PMOS) and 6 (CMOS inverter). Same physics, scaled
+used to validate milestones 5 (NMOS / PMOS), 6 (CMOS inverter) and 7 (RC and ring oscillator). Same physics, scaled
 units and parameters as the 1D prototype, which it imports (`../proto1d/semi1d.ms`). It
 needs the `semisim` plugin, so run it with the engine built in this project
 (`../raylib-miniscript`).
@@ -44,6 +44,12 @@ switches to any script that imports `semi2d`:
   and rows are refined at the silicon surface (0.25 LD) and at junctions, grading smoothly
   to coarse cells elsewhere. `designMOSFET` and `designInverter` reproduce `makeMOSFET` and
   `makeInverter` (on a 2 LD grid, their 1 LD details round up to 2).
+- `ring.ms`: ring oscillators, an odd number of the `design2d` inverters side by side on one
+  substrate (`../raylib-miniscript ring.ms [--stages N] [--plot] ...`; options at the top
+  of the file). Prints the period, stage delays, swing and supply charge per period, and
+  with `--plot` a strip chart of the node voltages.
+- `tests_ring.ms`: milestone 7: RC charging through a silicon resistor, and 3- and 5-stage
+  rings (about 20 s).
 - `bench.ms`: speed against fidelity for solver and mesh shortcuts (Newton tolerance,
   factorization reuse, time-step policy, coarser columns and rows), each compared with the
   exact baseline on NMOS currents and the inverter's transfer curve and switching delays
@@ -102,6 +108,41 @@ Geometry matters, as it should. A first layout with a shallow, lightly doped N-w
 well/substrate depletion region reached the PMOS wells, and holes punched through from the
 PMOS source to the substrate (a parasitic vertical PNP). Widening the lateral spacing did
 not help; a deeper, more heavily doped well fixed it, as in a real process.
+
+## The ring oscillator
+
+`design2d.designRing` puts N inverters (the milestone 6 layout) side by side on one P
+substrate, each N-well followed by 10 LD of substrate before the next stage's NMOS. Stage k
+has its gates on net `nk` and its drains on `n(k+1)`, the last driving `n0`: every stage net
+is a floating node touching one stage's drains and the next stage's gates. Nothing in the
+engine knows about the loop. The three-stage ring is 8442 cells (402 x 21) on the automatic
+1 LD mesh.
+
+- Startup: `n0` is held low while the supply ramps up, then released, and the ring
+  oscillates at full amplitude from the first cycle. Without that kick (`--nokick`) all
+  three nodes power up to the metastable point, 12.6 VT (the inverter's switching
+  threshold), and sit there for about 3000 time units while the small asymmetries of the
+  layout grow; then it oscillates with the same period.
+- Three stages: period 771 time units, the same to 4 digits after the first cycle. Each
+  stage's output falls in 40 and rises in 217 (the weak PMOS, now loaded by the next
+  stage's gates), and the period is exactly 3 x (40 + 217). The nodes swing from -1.2 to
+  only 34.4 VT: a rising node is pulled down again before it reaches VDD.
+- Five stages: period 1453, 1.89 times the three-stage period rather than 5/3. With more
+  time per half cycle, each node swings rail to rail (-2.0 to 41.1, overshooting through
+  the gate-drain capacitance), so each transition is longer (fall 56, rise 234).
+- The charge from the supply in each period returns through ground exactly (2640.69 both
+  ways), so no charge is lost or created in the floating nodes.
+- Time steps adapt so the fastest node moves about 1 VT per step (`--dv`). Backward Euler's
+  error shows in the period: 758, 771 and 777 for 2, 1 and 0.5 VT per step. Newton
+  tolerance 1e-3 with factorization reuse matches exact Newton to 6 digits, at a quarter of
+  the cost: 4 periods take about 5 s (680 steps, 3300 Newton iterations, 530 factorizations).
+- Unit 2 LD designs run 13% slower (period 874): rounding the 1 LD contact insets and gate
+  overlaps up to 2 LD adds overlap capacitance.
+
+RC (in `tests_ring.ms`): a 20 LD N-type bar charging a parallel-plate capacitor through its
+far end. R from a DC solve and C from the plate charge match the bar and plate formulas;
+the charging and discharging time constants match RC to 0.4% (backward Euler, 50 steps per
+RC).
 
 ## Speed
 

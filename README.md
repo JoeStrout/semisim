@@ -1,7 +1,7 @@
 # Semiconductor sandbox
 
 An educational, material-based electronics simulator. Design notes are in `notes/`; the
-1D and 2D prototypes are in `proto1d/` and `proto2d/`, and the C++ reference engine is in
+1D, 2D and 3D prototypes are in `proto1d/`, `proto2d/` and `proto3d/`, and the C++ reference engine is in
 `plugins/semisim/`.
 
 ## Layout
@@ -11,6 +11,7 @@ An educational, material-based electronics simulator. Design notes are in `notes
 | `notes/` | Design documents |
 | `proto1d/` | 1D MiniScript prototype (solver, tests, viewer) |
 | `proto2d/` | 2D prototype: MOSFET and CMOS inverter cross-sections, tests, viewer (needs the plugin) |
+| `proto3d/` | 3D prototype: 3D devices on the native engine, mesher, tests, slice viewer (needs the plugin) |
 | `plugins/semisim/` | Our native plugin for raylib-miniscript: the C++ reference engine and its bindings |
 | `assets/main.ms` | Default script when the engine runs with no arguments |
 | `update-engine.sh` | Copies the engine sources from `../raylib-miniscript` |
