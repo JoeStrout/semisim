@@ -148,6 +148,11 @@ void FillDevice(ValueDict& m) {
 			params.threads = (int)DictNumber(d, "threads", 0).DoubleValue();
 			params.tol = DictNumber(d, "tol", params.tol).DoubleValue();
 			params.reuse = DictNumber(d, "reuse", params.reuse).DoubleValue();
+			params.method = (int)DictNumber(d, "gummel", params.method).DoubleValue();
+			params.gummelMax = (int)DictNumber(d, "gummelMax", params.gummelMax).DoubleValue();
+			params.gummelInner = (int)DictNumber(d, "gummelInner", params.gummelInner).DoubleValue();
+			params.gummelRelax = DictNumber(d, "gummelRelax", params.gummelRelax ? 1 : 0).DoubleValue() != 0;
+			params.gummelDtDC = DictNumber(d, "gummelDtDC", params.gummelDtDC).DoubleValue();
 		}
 		semisim::Device* dev = new semisim::Device(hx, hz, params);
 		ValueList ml = vm.GetList(), nl = vn.GetList();
@@ -324,6 +329,7 @@ void FillDevice(ValueDict& m) {
 		d.SetValue("iterCount", Value((double)dev->iterCount));
 		d.SetValue("factorCount", Value((double)dev->factorCount));
 		d.SetValue("lastFactors", Value((double)dev->lastFactors));
+		d.SetValue("linearCount", Value((double)dev->linearCount));
 		return IntrinsicResult(DynamicMap(d));
 	});
 	m.SetValue("status", WithNote(f,
@@ -331,7 +337,8 @@ void FillDevice(ValueDict& m) {
 		"DC solve), lastIterations, message (the last warning), and tAssemble, tFactor and tSolve "
 		"(cumulative seconds in Newton assembly, factorization and solves), strips (strips "
 		"the Newton solver factors in parallel), iterCount and factorCount (cumulative Newton "
-		"iterations and factorizations) and lastFactors (factorizations in the last Newton call)"));
+		"iterations and factorizations) and lastFactors (factorizations in the last Newton call); "
+		"with Gummel, iterCount counts outer iterations and linearCount the scalar linear solves"));
 
 	f = Intrinsic::Create("");
 	f.AddParam("dev");
@@ -387,6 +394,11 @@ void FillDevice(ValueDict& m) {
 		p.threads = (int)DictNumber(d, "threads", p.threads).DoubleValue();
 		p.tol = DictNumber(d, "tol", p.tol).DoubleValue();
 		p.reuse = DictNumber(d, "reuse", p.reuse).DoubleValue();
+		p.method = (int)DictNumber(d, "gummel", p.method).DoubleValue();
+		p.gummelMax = (int)DictNumber(d, "gummelMax", p.gummelMax).DoubleValue();
+		p.gummelInner = (int)DictNumber(d, "gummelInner", p.gummelInner).DoubleValue();
+		p.gummelRelax = DictNumber(d, "gummelRelax", p.gummelRelax ? 1 : 0).DoubleValue() != 0;
+		p.gummelDtDC = DictNumber(d, "gummelDtDC", p.gummelDtDC).DoubleValue();
 		return IntrinsicResult::Null;
 	});
 	m.SetValue("setSolver", WithNote(f,
@@ -394,7 +406,11 @@ void FillDevice(ValueDict& m) {
 		"(strips; 0 automatic), tol (Newton convergence, default 1e-8: largest potential step "
 		"in VT and relative density step), reuse (0: factor every Newton iteration; r > 0: keep "
 		"the factored Jacobian across iterations and steps, refactoring when an iteration fails "
-		"to shrink the step by the ratio r, e.g. 0.5)"));
+		"to shrink the step by the ratio r, e.g. 0.5), gummel (1: solve by Gummel iteration instead "
+		"of coupled Newton; tol then bounds each outer iteration's changes), gummelMax (outer "
+		"iterations allowed, default 400), gummelInner (Poisson Newton iterations per outer "
+		"iteration, default 1), gummelRelax (1: in transients, give Gummel's Poisson step the "
+		"carriers' conductivity, for steps much longer than the dielectric relaxation time)"));
 }
 
 void Fill(ValueDict& m) {

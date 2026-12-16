@@ -70,6 +70,14 @@ configs.auto1cheap = {"unit": 1, "ref": "fine1", "solver": cheapSolver, "dt0": 0
 configs.auto2cheap = {"unit": 2, "ref": "fine2", "solver": cheapSolver, "dt0": 0.5, "dtMax": 100, "grow": 1.5}
 configs.auto1g5 = {"unit": 1, "ref": "fine1", "mesh": {"grow": 0.5}}
 configs.auto1coarse = {"unit": 1, "ref": "fine1", "mesh": {"hEdgeX": 1, "hSurf": 0.5, "hJunc": 1}}
+// Gummel iteration on the default design mesh, compared with Newton on the same mesh
+configs.gum = {"unit": 1, "ref": "auto1", "solver": {"gummel": 1, "gummelRelax": 1}}
+configs.gum5 = {"unit": 1, "ref": "auto1", "solver": {"gummel": 1, "gummelRelax": 1, "tol": 1e-5}}
+configs.gum3 = {"unit": 1, "ref": "auto1", "solver": {"gummel": 1, "gummelRelax": 1, "tol": 1e-3}}
+configs.gum3in3 = {"unit": 1, "ref": "auto1", "solver": {"gummel": 1, "gummelRelax": 1, "tol": 1e-3, "gummelInner": 3}}
+configs.gumCheap = {"unit": 1, "ref": "auto1", "solver": {"gummel": 1, "gummelRelax": 1, "tol": 1e-3}, "dt0": 0.5, "dtMax": 100, "grow": 1.5}
+configs.auto1t1 = {"unit": 1, "ref": "auto1", "solver": {"threads": 1}}
+configs.auto1cheapT1 = {"unit": 1, "ref": "auto1", "solver": {"tol": 1e-3, "reuse": 0.5, "threads": 1}, "dt0": 0.5, "dtMax": 100, "grow": 1.5}
 order = ["baseline", "tol5", "tol3", "reuse", "reuse5", "reuse3", "bigdt", "cheap", "reuse8", "hugedt",
   "dx1", "rows2", "coarse", "coarse4", "coarseCheap", "deep2", "deep4", "mixed", "mixedCheap",
   "fine1", "auto1", "auto1merge", "fine2", "auto2", "auto1cheap", "auto2cheap", "auto1coarse", "auto1g5"]
@@ -178,6 +186,7 @@ runInverter = function(s)
 
 	// switching transient (as in tests_cmos.ms, with the config's step policy)
 	inv.solveDC {"in": 0}
+	c0 = counts(inv)
 	t = time
 	r.steps = 0
 	for edge in ["fall", "rise"]
@@ -211,7 +220,7 @@ runInverter = function(s)
 	end for
 	r.tTran = time - t
 	c = counts(inv)
-	r.tranCounts = [c[0] - r.dcCounts[0], c[1] - r.dcCounts[1]]
+	r.tranCounts = [c[0] - c0[0], c[1] - c0[1]]
 	st = semisim.status(inv.handle)
 	r.split = [st.tAssemble, st.tFactor, st.tSolve]
 	return r

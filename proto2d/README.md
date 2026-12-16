@@ -47,7 +47,9 @@ switches to any script that imports `semi2d`:
 - `bench.ms`: speed against fidelity for solver and mesh shortcuts (Newton tolerance,
   factorization reuse, time-step policy, coarser columns and rows), each compared with the
   exact baseline on NMOS currents and the inverter's transfer curve and switching delays
-  (`../raylib-miniscript bench.ms [config ...]`; about 45 s for all).
+  (`../raylib-miniscript bench.ms [config ...]`; about 45 s for all).  The Gummel
+  configurations (`gum`, `gum3`, `gum5`, `gumCheap`, ...) run only when named, and take
+  minutes: plain Gummel fails on the inverter's DC transfer.
 - `view2d.ms`: viewer with heat maps of structure, potential, electron and hole density, and
   current (with direction arrows), for an NMOS, PMOS (N / P keys) or inverter (I); gate and
   drain (or input and supply) controls; Id-Vg and Id-Vd sweeps, or the inverter's transfer

@@ -48,10 +48,10 @@ these functions directly.
 | `charge(dev, name)` | Charge on a node's metal |
 | `fields(dev)` | Map of lists phi, n, p |
 | `currentDensity(dev, carrier)` | [Jx, Jz] per cell |
-| `status(dev)` | time, lastDt, newtonTotal, lastIterations, message, solver timings, iteration and factorization counts |
+| `status(dev)` | time, lastDt, newtonTotal, lastIterations, message, solver timings, iteration and factorization counts (Gummel: outer iterations, scalar factorizations, linearCount) |
 | `setSingle(dev, single)` | float32 (1) or float64 (0) linear solves |
 | `setThreads(dev, threads)` | Strips (threads) for the Newton solver; 0: automatic (2) |
-| `setSolver(dev, options)` | Any of single, threads, tol (Newton tolerance, default 1e-8), reuse (0: factor every iteration; r: keep the factored Jacobian until an iteration shrinks the step by less than r) |
+| `setSolver(dev, options)` | Any of single, threads, tol (Newton tolerance, default 1e-8), reuse (0: factor every iteration; r: keep the factored Jacobian until an iteration shrinks the step by less than r); experimental: gummel (1: Gummel iteration instead of Newton), gummelRelax (1: Poisson step with the carriers' conductivity; needed for transients), gummelDtDC (its pseudo time step in DC with a floating output, default 1000), gummelInner, gummelMax |
 | `bandSolve(rows, cols, vals, rhs, single)` | General banded solve from triplets |
 
 `info semisim.create` (and so on) shows each function's full note.

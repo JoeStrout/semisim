@@ -540,6 +540,273 @@ int Device::Newton(double dt, int maxIter, double tol) {
 	return 0;
 }
 
+//----------------------------------------------------------------------
+// Gummel iteration.  Each outer iteration solves, in turn:
+//   1. Poisson for phi (and the floating-node voltages), with the quasi-Fermi
+//      levels frozen, so n = nRef e^(phi - phiRef) and p = pRef e^(phiRef - phi):
+//      gummelInner Newton iterations on one unknown per cell;
+//   2. electron continuity for n at the new phi (linear but for recombination,
+//      linearized about the present n, p);
+//   3. hole continuity for p, likewise, with the new n.
+// Each is a scalar banded system with half-bandwidth Nz (Newton's is 3 Nz),
+// so a factorization costs about 1/27 of Newton's.  The floating-node charge
+// (or, for an ohmic node in DC, current) balance joins the Poisson solve, with
+// the contact currents' dependence on phi and v through the frozen
+// quasi-Fermi levels; the carriers' response is caught by the outer loop.
+
+// Solve A x = r for the bordered system [A B; C D] [x; v] = [r; g], given A
+// factored and Y = A^-1 B.  On entry x holds A^-1 r.
+static bool SchurSolve(int K, long M, std::vector<double>& x, std::vector<double>& v,
+                       const std::vector<std::vector<double>>& Y, const std::vector<std::vector<double>>& C,
+                       const std::vector<double>& D, const std::vector<double>& g) {
+	v.assign(K, 0);
+	if (K == 0) return true;
+	std::vector<double> S(K * K), s(K);
+	for (int k = 0; k < K; k++) {
+		double acc = g[k];
+		for (long i = 0; i < M; i++) acc -= C[k][i] * x[i];
+		s[k] = acc;
+		for (int j = 0; j < K; j++) {
+			double sum = D[k*K + j];
+			for (long i = 0; i < M; i++) sum -= C[k][i] * Y[j][i];
+			S[k*K + j] = sum;
+		}
+	}
+	for (int col = 0; col < K; col++) {
+		int piv = col;
+		for (int r = col + 1; r < K; r++) if (std::fabs(S[r*K + col]) > std::fabs(S[piv*K + col])) piv = r;
+		if (S[piv*K + col] == 0) return false;
+		if (piv != col) {
+			for (int j = 0; j < K; j++) std::swap(S[col*K + j], S[piv*K + j]);
+			std::swap(s[col], s[piv]);
+		}
+		for (int r = col + 1; r < K; r++) {
+			double m = S[r*K + col] / S[col*K + col];
+			for (int j = col; j < K; j++) S[r*K + j] -= m * S[col*K + j];
+			s[r] -= m * s[col];
+		}
+	}
+	for (int r = K - 1; r >= 0; r--) {
+		double acc = s[r];
+		for (int j = r + 1; j < K; j++) acc -= S[r*K + j] * v[j];
+		v[r] = acc / S[r*K + r];
+	}
+	for (int j = 0; j < K; j++) for (long i = 0; i < M; i++) x[i] -= Y[j][i] * v[j];
+	return true;
+}
+
+int Device::Gummel(double dt, int maxIter, double tol) {
+	if (tol <= 0) tol = params.tol;
+	if (maxIter <= 0) maxIter = params.gummelMax;
+	const bool transient = dt > 0;
+	const double w = transient ? dt : 1;
+	const double ni = params.ni, ni2 = ni*ni, tau = params.tau, mun = params.mun, mup = params.mup;
+
+	std::vector<int> fl, kOf(nodes.size(), -1);
+	for (size_t k = 0; k < nodes.size(); k++) {
+		if (nodes[k].floating) { kOf[k] = (int)fl.size(); fl.push_back((int)k); }
+	}
+	const int K = (int)fl.size();
+	// relaxation step: dt in a transient, a pseudo time step in DC
+	// (in DC, only with a floating node that touches silicon, whose current
+	// balance plain Gummel resolves very slowly)
+	bool ohmicFloat = false;
+	for (int k : fl) if (nodes[k].ohmic) ohmicFloat = true;
+	const double rdt = transient ? dt : (ohmicFloat ? params.gummelDtDC : 0);
+	const bool relax = params.gummelRelax && rdt > 0;
+	double lastStep = 0, rho = 0;
+	factorsValid = false;   // Newton's kept factors do not survive a Gummel solve
+
+	BandLU<double> A;
+	A.Resize(N, Nz, Nz);
+	std::vector<double> R(N), phiRef(N), nRef(N), pRef(N), phiStart(N), nStart(N), pStart(N), G(K), D(K*K), dv;
+	std::vector<std::vector<double>> Y(K, std::vector<double>(N)), C(K, std::vector<double>(N));
+	lastFactors = 0;
+
+	for (int it = 1; it <= maxIter; it++) {
+		phiStart = phi; nStart = n; pStart = p;
+		std::vector<double> vStart;
+		for (int k = 0; k < K; k++) vStart.push_back(nodes[fl[k]].v);
+
+		// 1. Poisson with frozen quasi-Fermi levels; or, with gummelRelax in a
+		// transient, the Poisson step with the continuity equations eliminated
+		// approximately (dn = -dt/vol (Rn + dRn/dphi dphi), likewise p), so that
+		// the carriers' drift response to the potential enters as a conductivity
+		// alongside the permittivity: the matrix stays scalar, with the same
+		// pattern.  Without it, a step much longer than the dielectric relaxation
+		// time converges very slowly.
+		phiRef = phi; nRef = n; pRef = p;
+		const int inners = relax ? 1 : params.gummelInner;
+		for (int inner = 0; inner < inners; inner++) {
+			double t0 = Now();
+			A.Clear();
+			std::fill(R.begin(), R.end(), 0.0);
+			std::fill(D.begin(), D.end(), 0.0);
+			for (int k = 0; k < K; k++) {
+				std::fill(Y[k].begin(), Y[k].end(), 0.0);
+				std::fill(C[k].begin(), C[k].end(), 0.0);
+				const Node& nd = nodes[fl[k]];
+				G[k] = transient ? -qOld[fl[k]] : (nd.ohmic ? 0 : -nd.q0);
+			}
+			for (int c = 0; c < N; c++) {
+				if (!si[c]) { if (metal[c]) A.Add(c, c, 1); continue; }
+				double e = std::exp(phi[c] - phiRef[c]);
+				double nc = nRef[c] * e, pc = pRef[c] / e;
+				R[c] += (pc - nc + doping[c]) * vol[c];
+				if (relax && transient) R[c] += vol[c] * ((nc - nOld[c]) - (pc - pOld[c]));
+				if (!relax) A.Add(c, c, -(pc + nc) * vol[c]);
+			}
+			for (size_t f = 0; f < faces.size(); f++) {
+				const Face& F = faces[f];
+				int a = F.a, b = F.b; double t = F.T;
+				int k = -1;
+				double u;
+				if (b >= 0) {
+					u = phi[b] - phi[a];
+					R[a] += t*u; R[b] -= t*u;
+					A.Add(a, a, -t); A.Add(a, b, t); A.Add(b, b, -t); A.Add(b, a, t);
+				} else {
+					u = bphi[f] - phi[a];
+					R[a] += t*u;
+					A.Add(a, a, -t);
+					k = kOf[F.node];
+					if (k >= 0) {
+						Y[k][a] += t;
+						if (transient || !nodes[fl[k]].ohmic) {
+							G[k] += t*u;
+							C[k][a] -= t;
+							D[k*K + k] += t;
+						}
+					}
+				}
+				if (!F.act || (k < 0 && !relax)) continue;
+				double e = std::exp(phi[a] - phiRef[a]);
+				double na = nRef[a] * e, pa = pRef[a] / e;
+				double nB = b >= 0 ? n[b] : F.n0, pB = b >= 0 ? p[b] : F.p0;
+				double cn = mun * F.CC, cp = mup * F.CC;
+				double Bp = Bern(u), Bm = Bern(-u), dBp = BernD(u), dBm = BernD(-u);
+				double Fn = cn * (na*Bm - nB*Bp), Fp = cp * (pa*Bp - pB*Bm);
+				double Fn_u = -cn * (na*dBm + nB*dBp), Fp_u = cp * (pa*dBp + pB*dBm);
+				if (relax) {
+					double J = rdt * (Fn - Fp), g = rdt * (Fn_u - Fp_u);
+					R[a] += J;
+					A.Add(a, a, -g);
+					if (b >= 0) {
+						R[b] -= J;
+						A.Add(a, b, g); A.Add(b, b, -g); A.Add(b, a, g);
+					} else if (k >= 0) {
+						Y[k][a] += g;
+					}
+				}
+				if (k < 0) continue;
+				// the node's contact current, with the densities frozen (relax) or
+				// their quasi-Fermi levels frozen
+				double dna = relax ? 0 : na, dpa = relax ? 0 : -pa;
+				G[k] += w * (Fn - Fp);
+				C[k][a] += w * ((cn*Bm*dna - Fn_u) - (cp*Bp*dpa - Fp_u));
+				D[k*K + k] += w * (Fn_u - Fp_u);
+			}
+			for (int c = 0; c < N; c++) R[c] = -R[c];
+			for (int k = 0; k < K; k++) G[k] = -G[k];
+			double t1 = Now(); tAssemble += t1 - t0;
+			if (A.Factor() >= 0) { message = "Gummel: singular Poisson matrix"; return 0; }
+			factorCount++; lastFactors++;
+			double t2 = Now(); tFactor += t2 - t1;
+			A.Solve(R.data());
+			for (int k = 0; k < K; k++) A.Solve(Y[k].data());
+			linearCount += 1 + K;
+			if (!SchurSolve(K, N, R, dv, Y, C, D, G)) { message = "Gummel: singular node system"; return 0; }
+			tSolve += Now() - t2;
+			double maxd = 0;
+			for (int c = 0; c < N; c++) maxd = std::max(maxd, std::fabs(R[c]));
+			for (double x : dv) maxd = std::max(maxd, std::fabs(x));
+			double alpha = maxd > 1 ? 1 / maxd : 1;
+			for (int c = 0; c < N; c++) if (!metal[c]) phi[c] += alpha * R[c];
+			if (K > 0) {
+				for (int k = 0; k < K; k++) nodes[fl[k]].v += alpha * dv[k];
+				UpdateBoundary();
+			}
+			if (maxd < tol) break;
+		}
+		if (!relax) {
+			for (int c = 0; c < N; c++) {
+				if (!si[c]) continue;
+				double e = std::exp(phi[c] - phiRef[c]);
+				n[c] = nRef[c] * e; p[c] = pRef[c] / e;
+			}
+		}
+
+		// 2, 3. continuity for n, then p (one Newton step each: exact but for
+		// the recombination term's dependence on the carrier itself)
+		for (int carrier = 0; carrier < 2; carrier++) {
+			double t0 = Now();
+			std::vector<double>& x = carrier == 0 ? n : p;
+			const std::vector<double>& xOld = carrier == 0 ? nOld : pOld;
+			const double mu = carrier == 0 ? mun : mup;
+			A.Clear();
+			std::fill(R.begin(), R.end(), 0.0);
+			for (int c = 0; c < N; c++) {
+				if (!si[c]) { A.Add(c, c, 1); continue; }
+				double hv = vol[c], nc = n[c], pc = p[c];
+				double Dn = tau * (nc + pc + 2*ni);
+				double U = (nc*pc - ni2) / Dn;
+				R[c] += hv*U;
+				double dU = hv * ((carrier == 0 ? pc : nc) - tau*U) / Dn;
+				if (transient) { R[c] += hv * (x[c] - xOld[c]) / dt; dU += hv / dt; }
+				A.Add(c, c, dU);
+			}
+			for (size_t f = 0; f < faces.size(); f++) {
+				const Face& F = faces[f];
+				if (!F.act) continue;
+				int a = F.a, b = F.b;
+				double u = (b >= 0 ? phi[b] : bphi[f]) - phi[a];
+				// electrons: F = cn (xA B(-u) - xB B(u)); holes: the same with u -> -u
+				double s = carrier == 0 ? u : -u;
+				double cc = mu * F.CC, B1 = Bern(-s), B2 = Bern(s);
+				double xB = b >= 0 ? x[b] : (carrier == 0 ? F.n0 : F.p0);
+				double Fl = cc * (x[a]*B1 - xB*B2);
+				R[a] += Fl;
+				A.Add(a, a, cc*B1);
+				if (b < 0) continue;
+				R[b] -= Fl;
+				A.Add(a, b, -cc*B2);
+				A.Add(b, b, cc*B2);
+				A.Add(b, a, -cc*B1);
+			}
+			for (int c = 0; c < N; c++) R[c] = -R[c];
+			double t1 = Now(); tAssemble += t1 - t0;
+			if (A.Factor() >= 0) { message = "Gummel: singular continuity matrix"; return 0; }
+			factorCount++; lastFactors++;
+			double t2 = Now(); tFactor += t2 - t1;
+			A.Solve(R.data());
+			linearCount++;
+			tSolve += Now() - t2;
+			for (int c = 0; c < N; c++) if (si[c]) x[c] = std::max(x[c] + R[c], x[c] / 10);
+		}
+
+		// convergence: the outer iteration's changes
+		double maxPhi = 0, maxRel = 0;
+		for (int c = 0; c < N; c++) {
+			maxPhi = std::max(maxPhi, std::fabs(phi[c] - phiStart[c]));
+			if (!si[c]) continue;
+			maxRel = std::max(maxRel, std::fabs(n[c] - nStart[c]) / nStart[c]);
+			maxRel = std::max(maxRel, std::fabs(p[c] - pStart[c]) / pStart[c]);
+		}
+		for (int k = 0; k < K; k++) maxPhi = std::max(maxPhi, std::fabs(nodes[fl[k]].v - vStart[k]));
+		lastIterations = it;
+		iterCount++;
+		if (!(maxPhi == maxPhi) || !(maxRel == maxRel)) { message = "Gummel: NaN"; return 0; }
+		// Gummel converges linearly, so a small change can hide a large error:
+		// estimate the contraction ratio rho from successive changes, and stop
+		// when the remaining error, about step rho / (1 - rho), is below tol.
+		double step = std::max(maxPhi, maxRel);
+		if (lastStep > 0) rho = std::max(0.5 * rho, std::min(step / lastStep, 0.999));
+		lastStep = step;
+		if (step < tol && (it > 1 || step < tol / 10) && step * rho / (1 - rho) < tol) return it;
+	}
+	return 0;
+}
+
 // Strips for the Newton solver: params.threads, else 2 (small systems: 1).
 // Two strips, each eliminated toward the one separator between them, do no
 // more arithmetic than one, and halve the factorization time.  More strips
@@ -576,12 +843,14 @@ bool Device::SolveDC(const std::vector<int>& which, const std::vector<double>& v
 		for (size_t i = 0; i < drv.size(); i++) nodes[drv[i]].v = start[i] + tryF * (target[i] - start[i]);
 		UpdateBoundary();
 		Snapshot snap = Save();
-		int it = Newton(0);
+		int it = Solve(0);
 		if (it) {
 			frac = tryF;
 			newtonTotal += it;
 			if (frac >= 1) break;
-			if (lastFactors < 6) step *= 1.5;
+			// grow the step when the solve was easy (Gummel: under 30 outer iterations)
+			int effort = params.method == 1 ? it / 5 : lastFactors;
+			if (effort < 6) step *= 1.5;
 		} else {
 			Restore(snap);
 			step /= 2;
@@ -601,7 +870,7 @@ bool Device::SolveDC(const std::vector<int>& which, const std::vector<double>& v
 
 bool Device::Step(double dt, int depth) {
 	Snapshot snap = Save();
-	if (Newton(dt)) {
+	if (Solve(dt)) {
 		stepStartPhi = phiOld;
 		stepStartBphi = bphiOld;
 		SaveOld();

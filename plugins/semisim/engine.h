@@ -47,6 +47,14 @@ struct Params {
 	// DC continuation steps and time steps, and refactor only when an
 	// iteration fails to shrink the step by at least this ratio (e.g. 0.5).
 	double reuse = 0;
+	// Solution method: 0 = fully coupled Newton; 1 = Gummel (decoupled:
+	// nonlinear Poisson with frozen quasi-Fermi levels, then electron and hole
+	// continuity, repeated until the outer changes fall below tol).
+	int method = 0;
+	int gummelMax = 400;   // Gummel outer iterations before giving up
+	int gummelInner = 1;   // Poisson Newton iterations per outer iteration
+	bool gummelRelax = false; // Poisson step with the carriers' conductivity (see Gummel)
+	double gummelDtDC = 1000; // its pseudo time step in DC with a floating ohmic node (0: none)
 };
 
 // An electrode: all metal with one name, plus unnamed conductors ("metalK").
@@ -95,7 +103,8 @@ public:
 	double lastDt = 0;                     // 0 after a DC solve
 	int newtonTotal = 0, lastIterations = 0;
 	int lastFactors = 0;                   // factorizations in the last Newton call
-	long iterCount = 0, factorCount = 0;   // Newton iterations and factorizations (cumulative)
+	long iterCount = 0, factorCount = 0;   // Newton (or Gummel outer) iterations and factorizations (cumulative)
+	long linearCount = 0;                  // Gummel: scalar linear solves (cumulative)
 	// Seconds spent in Newton assembly, factorization and solves (cumulative)
 	double tAssemble = 0, tFactor = 0, tSolve = 0;
 	std::string message;                   // last warning or error
@@ -115,6 +124,11 @@ public:
 	// Returns the iteration count, or 0 if it did not converge.
 	// tol <= 0 means params.tol.
 	int Newton(double dt, int maxIter = 30, double tol = 0);
+	// Gummel iteration for one step (dt <= 0: steady state).  Returns the
+	// outer iteration count, or 0 if it did not converge.
+	int Gummel(double dt, int maxIter = 0, double tol = 0);
+	// Newton or Gummel, as params.method says.
+	int Solve(double dt) { return params.method == 1 ? Gummel(dt) : Newton(dt); }
 
 	// Observables
 	double TerminalCurrent(int k, bool conductionOnly = false) const;
