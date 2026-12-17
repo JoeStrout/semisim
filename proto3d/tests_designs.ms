@@ -4,8 +4,9 @@
 // (all of them by default; --list prints the names, --fine uses the default
 // mesh, which is more accurate and much slower).
 //
-// Each design is loaded from its file, cropped to its bounds plus a margin,
-// meshed on a column mesh (coarse by default) and solved: devices by DC
+// Each design is loaded from its file and meshed over its whole volume on a
+// column mesh (coarse by default; far from the features, columns grow to 64
+// LD), and solved: devices by DC
 // operating points, gates by their truth tables (DC), and latches,
 // flip-flops and the ring oscillator by transients.  Voltages are in VT,
 // with VDD = 40 VT.
@@ -14,7 +15,11 @@ import "designfile"
 import "design3d"
 
 VDD = 40
-coarse = {"hEdgeX": 1, "hSurf": 0.5, "hJunc": 2, "hmaxOx": 3, "hmaxZ": 6, "hmaxXY": 8}
+// Not cropped: a boundary near the features changes the physics (an NMOS
+// carries 50% more current with 2 LD of body beyond its channel edges than
+// with the whole volume, and a crop hides leakage into the substrate).  Far
+// from the features, meshColumns' defaults make the columns coarse.
+coarse = {"hEdgeX": 1, "hSurf": 0.5, "hJunc": 2, "hmaxOx": 3, "hmaxZ": 6}
 meshOpts = coarse
 
 failures = 0
@@ -36,14 +41,14 @@ fmt = function(x, digits=3)
 	return str(round(x, digits))
 end function
 
-// Load, crop and mesh a design; every node not in driven floats.
+// Load and mesh a design; every node not in driven floats.
 openDesign = function(name, driven)
 	df = designfile.load(file.child(file.child(file.curdir, "designs"), name + ".design"))
 	if df == null then
 		print "  " + designfile.lastError
 		return null
 	end if
-	d3 = df.crop(2).toDesign3
+	d3 = df.toDesign3
 	if d3 == null then
 		print "  " + designfile.lastError
 		return null
@@ -120,15 +125,20 @@ end function
 //----------------------------------------------------------------------
 // Resistors, capacitors, diodes
 
+// Linear at small bias.  At larger bias the higher end's junction with the
+// grounded substrate is reverse biased, and its depletion narrows the
+// resistor (as in a JFET): a lightly doped well resistor shows it most.
 resistor = function(name)
 	d = openDesign(name, ["a", "b", "body"])
-	i = []
-	for v in [5, 10]
+	i = {}
+	for v in [0.5, 1, 5, 10]
 		d.solveDC {"b": v}
-		i.push current(d, "b")
+		i[v] = current(d, "b")
 	end for
-	check "R = " + fmt(10 / i[1]) + "; linear (I(10) / I(5) = " + fmt(i[1] / i[0], 4) + ")", i[0] > 0 and abs(i[1] / i[0] - 2) < 0.1
+	print "    I(10) / I(5) = " + fmt(i[10] / i[5], 4) + " (depletion narrows the resistor)"
+	check "R = " + fmt(1 / i[1]) + "; linear at small bias (I(1) / I(0.5) = " + fmt(i[1] / i[0.5], 4) + ")", i[1] > 0 and abs(i[1] / i[0.5] - 2) < 0.05
 end function
+
 add "resistor_nwell", function; resistor "resistor_nwell"; end function
 add "resistor_nplus", function; resistor "resistor_nplus"; end function
 

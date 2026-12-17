@@ -17,8 +17,9 @@
 // plane across the whole device, so a small feature refines a whole slab.
 //
 // meshColumns instead makes a column mesh (semi3d.ColumnDevice): rectangles
-// in x-y, fine only beside feature edges and only across them, up to hmaxXY
-// (8 LD) elsewhere, with the same rows in z.  It needs the sparse solvers (any 3D
+// in x-y, fine only beside feature edges and only across them, growing fast
+// beyond farFrom (4 LD) from them, up to hmaxXY (64 LD), with the same rows
+// in z.  It needs the sparse solvers (any 3D
 // device uses them).
 
 if env.MS_IMPORT_PATH.indexOf("proto2d") == null then
@@ -39,9 +40,11 @@ for k in design2d.meshDefaults.indexes
 end for
 meshDefaults.hEdgeY = null      // null: hEdgeX
 meshDefaults.hmaxY = null       // null: hmaxX
-meshDefaults.hmaxXY = 8         // meshColumns: the largest column side,
+meshDefaults.hmaxXY = 64        // meshColumns: the largest column side,
 meshDefaults.sizeSlack = 1.3    //   how far a side may exceed the graded size,
 meshDefaults.maxAspect = 8      //   and the largest ratio of a column's sides
+meshDefaults.farFrom = 4        // meshColumns: beyond this distance (LD) from
+meshDefaults.growFar = 1        //   any edge, sizes grow at growFar (null: grow)
 
 //----------------------------------------------------------------------
 Design3 = {}
@@ -284,7 +287,8 @@ end function
 //     cell unlike its x neighbor), and likewise its depth (y), each to within
 //     a factor sizeSlack (powers of 2 can't match the grading closely), so
 //     columns are fine only beside a feature edge, and only across it; and
-//     at most hmaxXY;
+//     at most hmaxXY.  Beyond farFrom (LD) from the edge, the size grows at
+//     growFar instead of grow, so a large empty volume costs few columns;
 //   - sides are at most maxAspect times each other, and across a shared edge,
 //     neighbors' widths and depths differ by at most 2x.
 // opts overrides meshDefaults.  With build = false, return the device unbuilt.
@@ -293,6 +297,8 @@ Design3.meshColumns = function(opts=null, build=true)
 	u = self.unit; cols = self.cols; rows = self.rows; K = cols * rows
 	hEdge = o.hEdgeX; grow = o.grow; hmax = o.hmaxXY
 	slack = o.sizeSlack; maxAspect = o.maxAspect
+	growFar = o.growFar; farFrom = o.farFrom
+	if growFar == null then growFar = grow
 
 	// an id per distinct stack (design cells alike in every layer share one)
 	ids = [0] * K; idOf = {}; reps = []
@@ -336,7 +342,12 @@ Design3.meshColumns = function(opts=null, build=true)
 		end while
 		allowed = [0] * K
 		for k in range(0, K - 1)
-			r = hEdge + grow * (dist[k] + 0.5) * u
+			dd = (dist[k] + 0.5) * u
+			if dd <= farFrom then
+				r = hEdge + grow * dd
+			else
+				r = hEdge + grow * farFrom + growFar * (dd - farFrom)
+			end if
 			if r > hmax then r = hmax
 			allowed[k] = r * slack
 		end for

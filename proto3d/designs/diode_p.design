@@ -15,14 +15,14 @@ layer 5 name gox thickness 0.5 fill o
   137-138: 121o 14m 121o
 
 layer 6 name si1 thickness 4 fill p
-  106-115: 110p 36n 110p
-  116-131: 110p 10n 16P 10n 110p
-  132-135: 110p 36n 110p
-  136-139: 110p 10n 16N 10n 110p
-  140-149: 110p 36n 110p
+  100-115: 104p 48n 104p
+  116-131: 104p 16n 16P 16n 104p
+  132-135: 104p 48n 104p
+  136-139: 104p 16n 16N 16n 104p
+  140-145: 104p 48n 104p
 
 layer 7 name si2 thickness 10 fill p
-  106-149: 110p 36n 110p
+  100-145: 104p 48n 104p
 
 layer 8 name si3 thickness 10 fill p
 

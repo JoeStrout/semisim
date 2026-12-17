@@ -3,69 +3,69 @@ title D latch (transmission gates), transparent while en is high
 size 256 256 32
 unit 1
 terminal gnd 0 0 9
-terminal vdd 61 149 2
-terminal gnd 61 103 2
-terminal d 103 111 2
-terminal en 77 111 2
-terminal q 135 111 2
-terminal qb 153 111 2
+terminal vdd 51 155 2
+terminal gnd 51 97 2
+terminal d 103 105 2
+terminal en 77 105 2
+terminal q 135 105 2
+terminal qb 153 105 2
 
 layer 0 name m2 thickness 1 fill o
-  118-119: 76o 71m 5o 28m 76o
-  122-123: 84o 46m 4o 54m 68o
-  126-127: 118o 46m 92o
-  130-131: 126o 21m 109o
+  112-113: 76o 71m 5o 28m 76o
+  116-117: 84o 46m 4o 54m 68o
+  120-121: 118o 46m 92o
+  124-125: 126o 21m 109o
 
 layer 1 name ild2 thickness 2 fill o
-  118-119: 76o 4m 30o 4m 29o 4m 5o 4m 20o 4m 76o
-  122-123: 84o 4m 22o 4m 12o 4m 4o 4m 46o 4m 68o
-  126-127: 118o 4m 38o 4m 92o
-  130-131: 126o 4m 13o 4m 109o
+  112-113: 76o 4m 30o 4m 29o 4m 5o 4m 20o 4m 76o
+  116-117: 84o 4m 22o 4m 12o 4m 4o 4m 46o 4m 68o
+  120-121: 118o 4m 38o 4m 92o
+  124-125: 126o 4m 13o 4m 109o
 
 layer 2 name m1 thickness 1 fill o
-  102-104: 60o 136m 60o
-  105-109: 68o 4m 96o 4m 84o
-  110-113: 68o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 68o
-  114-117: 76o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 12o 4m 4o 4m 68o
-  118-119: 76o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 5o 4m 5o 4m 4o 4m 12o 4m 4o 4m 68o
-  120-121: 76o 4m 4o 4m 14o 4m 12o 4m 4o 4m 4o 4m 5o 4m 5o 4m 4o 4m 12o 4m 4o 4m 68o
-  122-123: 76o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 5o 4m 5o 4m 4o 4m 12o 4m 4o 4m 68o
-  124-129: 76o 4m 4o 4m 14o 4m 4o 4m 4o 4m 12o 4m 5o 4m 5o 4m 4o 4m 12o 4m 4o 4m 68o
-  130-131: 76o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 5o 4m 5o 4m 4o 4m 12o 4m 4o 4m 68o
-  132-137: 76o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 12o 4m 4o 4m 68o
-  138-141: 68o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 68o
-  142-147: 68o 4m 96o 4m 84o
-  148-151: 60o 136m 60o
+  96-98: 50o 156m 50o
+  99-103: 68o 4m 96o 4m 84o
+  104-107: 68o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 68o
+  108-111: 76o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 12o 4m 4o 4m 68o
+  112-113: 76o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 5o 4m 5o 4m 4o 4m 12o 4m 4o 4m 68o
+  114-115: 76o 4m 4o 4m 14o 4m 12o 4m 4o 4m 4o 4m 5o 4m 5o 4m 4o 4m 12o 4m 4o 4m 68o
+  116-117: 76o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 5o 4m 5o 4m 4o 4m 12o 4m 4o 4m 68o
+  118-123: 76o 4m 4o 4m 14o 4m 4o 4m 4o 4m 12o 4m 5o 4m 5o 4m 4o 4m 12o 4m 4o 4m 68o
+  124-125: 76o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 5o 4m 5o 4m 4o 4m 12o 4m 4o 4m 68o
+  126-143: 76o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 12o 4m 4o 4m 68o
+  144-147: 68o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 68o
+  148-153: 68o 4m 96o 4m 84o
+  154-157: 50o 156m 50o
 
 layer 3 name ild1 thickness 3 fill o
-  110-113: 68o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 68o
-  138-141: 68o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 68o
-  149-150: 61o 134m 61o
+  104-107: 68o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 68o
+  144-147: 68o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 68o
+  155-156: 51o 154m 51o
 
 layer 4 name poly thickness 1 fill o
+  102-103: 73o 10g 24o 10g 6o 10g 24o 10g 6o 10g 73o
+  104-107: 68o 4m o 10g o 4m 14o 4m o 10g o 4m o 10g o 4m 14o 4m o 10g o 4m o 10g o 4m 68o
   108-109: 73o 10g 24o 10g 6o 10g 24o 10g 6o 10g 73o
-  110-113: 68o 4m o 10g o 4m 14o 4m o 10g o 4m o 10g o 4m 14o 4m o 10g o 4m o 10g o 4m 68o
-  114-115: 73o 10g 24o 10g 6o 10g 24o 10g 6o 10g 73o
-  136-137: 73o 10G 24o 10G 6o 10G 24o 10G 6o 10G 73o
-  138-141: 68o 4m o 10G o 4m 14o 4m o 10G o 4m o 10G o 4m 14o 4m o 10G o 4m o 10G o 4m 68o
   142-143: 73o 10G 24o 10G 6o 10G 24o 10G 6o 10G 73o
-  149-150: 61o 134m 61o
+  144-147: 68o 4m o 10G o 4m 14o 4m o 10G o 4m o 10G o 4m 14o 4m o 10G o 4m o 10G o 4m 68o
+  148-149: 73o 10G 24o 10G 6o 10G 24o 10G 6o 10G 73o
+  155-156: 51o 154m 51o
 
 layer 5 name gox thickness 0.5 fill o
-  110-113: 68o 4m 12o 4m 14o 4m 12o 4m 12o 4m 14o 4m 12o 4m 12o 4m 68o
-  138-141: 68o 4m 12o 4m 14o 4m 12o 4m 12o 4m 14o 4m 12o 4m 12o 4m 68o
-  149-150: 61o 134m 61o
+  104-107: 68o 4m 12o 4m 14o 4m 12o 4m 12o 4m 14o 4m 12o 4m 12o 4m 68o
+  144-147: 68o 4m 12o 4m 14o 4m 12o 4m 12o 4m 14o 4m 12o 4m 12o 4m 68o
+  155-156: 51o 154m 51o
 
 layer 6 name si1 thickness 4 fill p
-  108-115: 66p 8N 8p 8N 10p 8N 8p 8N 8p 8N 10p 8N 8p 8N 8p 8N 66p
-  126-135: 60p 136n 60p
-  136-143: 60p 6n 8P 8n 8P 10n 8P 8n 8P 8n 8P 10n 8P 8n 8P 8n 8P 6n 60p
-  144-147: 60p 136n 60p
-  148-151: 60p 136N 60p
-  152-153: 60p 136n 60p
+  102-109: 66p 8N 8p 8N 10p 8N 8p 8N 8p 8N 10p 8N 8p 8N 8p 8N 66p
+  126-141: 50p 156n 50p
+  142-149: 50p 16n 8P 8n 8P 10n 8P 8n 8P 8n 8P 10n 8P 8n 8P 8n 8P 16n 50p
+  150-153: 50p 156n 50p
+  154-157: 50p 156N 50p
+  158-159: 50p 156n 50p
 
 layer 7 name si2 thickness 10 fill p
-  126-153: 60p 136n 60p
+  126-159: 50p 156n 50p
 
 layer 8 name si3 thickness 10 fill p
 

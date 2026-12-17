@@ -128,6 +128,7 @@ static semisim::Params ReadParams(Value vp) {
 	params.gummelRelax = DictNumber(d, "gummelRelax", params.gummelRelax ? 1 : 0).DoubleValue() != 0;
 	params.gummelDtDC = DictNumber(d, "gummelDtDC", params.gummelDtDC).DoubleValue();
 	params.linear = (int)DictNumber(d, "linear", params.linear).DoubleValue();
+	params.tilesAbove = (int)DictNumber(d, "tilesAbove", params.tilesAbove).DoubleValue();
 	params.linearTol = DictNumber(d, "linearTol", params.linearTol).DoubleValue();
 	params.tileSize = (int)DictNumber(d, "tileSize", params.tileSize).DoubleValue();
 	params.tileOverlap = (int)DictNumber(d, "tileOverlap", params.tileOverlap).DoubleValue();
@@ -202,7 +203,7 @@ void FillDevice(ValueDict& m) {
 		"Make a device: column widths hx, row heights hz, and per cell (c = (ix*Ny + iy)*Nz + iz) a material "
 		"(\"si\", \"ox\", \"vac\" or \"metal\"), net doping, node name (metal; null for none) and "
 		"work-function offset; params is an optional map of ni, mun, mup, tau, single, threads, tol, reuse, "
-		"linear, linearTol, maxDphi, skipIdle, idleTol, tileSize, tileOverlap, tileRefactorIters, repeatable (see setSolver), and hy: "
+		"linear, tilesAbove, linearTol, maxDphi, skipIdle, idleTol, tileSize, tileOverlap, tileRefactorIters, repeatable (see setSolver), and hy: "
 		"a list of depths (y) for a 3D device (default [1]: a 2D slice of unit depth).  Labels the metal "
 		"into nodes and solves equilibrium; returns the device"));
 
@@ -386,6 +387,7 @@ void FillDevice(ValueDict& m) {
 		d.SetValue("tiles", Value((double)dev->TileCount()));
 		d.SetValue("gmresTotal", Value((double)dev->gmresTotal));
 		d.SetValue("activeUnknowns", Value((double)dev->tileActive));
+		d.SetValue("separator", Value((double)dev->SeparatorCells()));
 		return IntrinsicResult(DynamicMap(d));
 	});
 	m.SetValue("status", WithNote(f,
@@ -397,7 +399,8 @@ void FillDevice(ValueDict& m) {
 		"with Gummel, iterCount counts outer iterations and linearCount the scalar linear solves; "
 		"solver (\"band\", \"sparse LU\", \"tiles\" or \"GMRES+ILU\"), gmresIterations (in the last solve), "
 		"gmresTotal (cumulative, tiles), tiles (the tile count) and activeUnknowns (tiles: unknowns solved in the last "
-		"iteration, the rest idle)"));
+		"iteration, the rest idle), and separator (the cells a plane across the mesh's narrower middle "
+		"cuts, which the automatic solver choice compares with tilesAbove)"));
 
 	f = Intrinsic::Create("");
 	f.AddParam("dev");
@@ -460,6 +463,7 @@ void FillDevice(ValueDict& m) {
 		p.gummelRelax = DictNumber(d, "gummelRelax", p.gummelRelax ? 1 : 0).DoubleValue() != 0;
 		p.gummelDtDC = DictNumber(d, "gummelDtDC", p.gummelDtDC).DoubleValue();
 		p.linear = (int)DictNumber(d, "linear", p.linear).DoubleValue();
+		p.tilesAbove = (int)DictNumber(d, "tilesAbove", p.tilesAbove).DoubleValue();
 		p.linearTol = DictNumber(d, "linearTol", p.linearTol).DoubleValue();
 		p.tileSize = (int)DictNumber(d, "tileSize", p.tileSize).DoubleValue();
 		p.tileOverlap = (int)DictNumber(d, "tileOverlap", p.tileOverlap).DoubleValue();
@@ -484,7 +488,8 @@ void FillDevice(ValueDict& m) {
 		"iterations allowed, default 400), gummelInner (Poisson Newton iterations per outer "
 		"iteration, default 1), gummelRelax (1: in transients, give Gummel's Poisson step the "
 		"carriers' conductivity, for steps much longer than the dielectric relaxation time), linear "
-		"(linear solver: 0 automatic (banded in 2D; in 3D sparse LU, or tiles above 50k cells), 1 banded, "
+		"(linear solver: 0 automatic (banded in 2D; in 3D sparse LU, or tiles when the mesh's separator, "
+		"the cells cut by a plane across its narrower middle, exceeds tilesAbove, default 500), 1 banded, "
 		"2 sparse (direct LU where available, else GMRES + ILU), 3 GMRES + ILU, 4 GMRES + tiles), linearTol "
 		"(GMRES tolerance, default 1e-8), tileSize and tileOverlap (tile columns, default 24 and 2), "
 		"maxDphi (Newton's largest potential change per iteration, VT, default 4), "

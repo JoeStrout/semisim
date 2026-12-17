@@ -103,7 +103,8 @@ tiles side by side gains nothing (2.2 s with 1 or 12 threads); a GMRES
 iteration (all tile solves, a matrix product, orthogonalization) is limited
 by memory bandwidth, about 45 ms here (1 thread: 100 ms).
 
-In the engine (`linear` 4, or automatically above 50k cells), each Newton
+In the engine (`linear` 4, or automatically when the mesh's separator is
+over 500 cells: see `../bench_solver.ms`), each Newton
 iteration solves the whole system, cells and floating-node voltages
 together, by GMRES with the current Jacobian; the tile factors are kept as
 the preconditioner until GMRES slows down (see Device::TileStep).  The

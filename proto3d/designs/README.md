@@ -52,7 +52,9 @@ is an ideal conductor.
 
 ## Logic
 
-Each circuit is one row of CMOS cells. From bottom to top: the gnd rail, the NMOS
+Each circuit is one row of CMOS cells. The N-well reaches 16 LD past the PMOS
+transistors on every side, and its lower edge is 16 LD above the NMOS. With less, the
+lightly doped well punches through to the substrate (see `../layout.ms`). From bottom to top: the gnd rail, the NMOS
 transistors, a routing channel, the PMOS transistors in an N-well, the well tap and the
 vdd rail. Vertical metal-1 wires run from each contact. A net with several of them
 gets a metal-2 track across the channel. All nets are physical wires: there are no
@@ -80,22 +82,25 @@ the other). There the PMOS gates use a second name for the clock (`en'`, `clk'`,
 
 ## Tests (`../tests_designs.ms`)
 
-Each design is cropped to its bounds plus 2 cells and meshed on a coarse column mesh
-(`--fine` uses the default mesh, which is much slower). VDD = 40 VT.
+Each design is simulated over its whole volume, on a coarse column mesh whose columns
+grow to 64 LD away from the features (`--fine` uses the default mesh, which is much
+slower). The designs aren't cropped: a boundary close to the features changes the
+physics (see `../README.md`). VDD = 40 VT.
 
-- **Transistors**: MOSFET on/off ratio (Vgs = 24 against 0: about 1e3, since the
-  prototype's threshold is only a few VT); bipolar current gain (about 22 for the NPN
-  and 6 for the PNP); JFET pinch-off.
-- **Resistors**: current linear in voltage. **Capacitors**: MIM against the
+- **Transistors**: MOSFET on/off ratio (Vgs = 24 against 0: about 3e3 for the NMOS and
+  1e3 for the PMOS, since the prototype's threshold is only a few VT); bipolar current
+  gain (about 25 for the NPN and 7 for the PNP); JFET pinch-off.
+- **Resistors**: linear at small bias. At larger bias, depletion from the junction with
+  the substrate narrows them: I(10) / I(5) is 1.70 for the well resistor, 1.83 for N+. **Capacitors**: MIM against the
   parallel-plate value; the MOS capacitor's accumulation and inversion capacitance
   against the oxide's. **Diodes**: forward against reverse current.
 - **Gates**: full truth tables in DC. The transmission gate passes 0, VDD/2 and VDD.
 - **Latches and the flip-flop**: transient sequences of input changes, 1000 time units
   each in steps of 20, checking the outputs after each. **Ring oscillator**: transient,
-  from a kick, until it oscillates (period about 660 time units).
+  from a kick, until it oscillates (period about 750 time units).
 
-All pass. Cost on an M-series Mac: the devices take a few seconds in all, the small
-gates 10-45 s each (28k-72k cells), the XOR about 4 minutes (175k cells), the latches
-1.5-2.5 minutes, the ring oscillator 2.5 minutes, and the flip-flop about 9 minutes
-(247k cells). The whole suite takes about 25 minutes, so name the designs you want to
+All pass. Cost on an M-series Mac: the devices take 2.5-6 s each (mostly meshing the
+volume in script), the gates 12-90 s (43k-104k cells), the XOR 7 minutes (223k cells),
+the latches 2-3.5 minutes, the ring oscillator 3 minutes, and the flip-flop 9 minutes
+(255k cells). The whole suite takes about 32 minutes, so name the designs you want to
 test.

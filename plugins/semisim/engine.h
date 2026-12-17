@@ -76,10 +76,18 @@ struct Params {
 	bool gummelRelax = false; // Poisson step with the carriers' conductivity (see Gummel)
 	double gummelDtDC = 1000; // its pseudo time step in DC with a floating ohmic node (0: none)
 	// Linear solver for Newton and equilibrium: 0 = automatic (banded in 2D;
-	// in 3D, sparse LU, or tiles above 50k cells); 1 = banded (strips.h);
-	// 2 = sparse (direct LU where available, else GMRES + ILU); 3 = GMRES +
-	// ILU; 4 = GMRES + tiles (sparse.h; where unavailable, GMRES + ILU).
+	// in 3D, sparse LU, or tiles if the mesh's separator is larger than
+	// tilesAbove: see SeparatorCells); 1 = banded (strips.h); 2 = sparse
+	// (direct LU where available, else GMRES + ILU); 3 = GMRES + ILU; 4 =
+	// GMRES + tiles (sparse.h; where unavailable, GMRES + ILU).
 	int linear = 0;
+	// Automatic choice: tiles when SeparatorCells() exceeds this.  Sparse LU's
+	// cost grows with the separator (cells cut by a plane across the mesh's
+	// narrower middle) much more than with the cell count: a long thin row of
+	// 59k cells (separator 63) factors faster than tiles solve it, a square
+	// device of 19k cells (separator 864) is slower; the crossover in
+	// proto3d/bench_solver.ms is between 380 and 650.
+	int tilesAbove = 500;
 	double linearTol = 1e-8;  // GMRES relative residual (scaled system)
 	int tileSize = 24;        // tiles: columns per tile (at most), in x and y
 	// Time steps start from a prediction: the last step's changes (potential,
@@ -296,11 +304,14 @@ public:
 	bool SparseTiles() { SetupSparse(); return sp.UsesTiles(); }
 	int TileCount() const { return sp.TileCount(); }
 	int LastLinearIterations() const { return sp.lastIterations; }
+	// Cells cut by the smaller of the two planes through the middle of the
+	// column layout (x and y): the columns that reach the midline, times Nz.
+	int SeparatorCells() const;
 private:
 	void SetupSparse() {
 		int m = SparseSystem::Auto;
 		if (params.linear == 3) m = SparseSystem::Iterative;
-		if (params.linear == 4 || (params.linear == 0 && N > 50000)) m = SparseSystem::Tiles;
+		if (params.linear == 4 || (params.linear == 0 && SeparatorCells() > params.tilesAbove)) m = SparseSystem::Tiles;
 		for (SparseSystem* s : {&sp, &spEq}) {
 			s->method = m;
 			s->tol = params.linearTol;

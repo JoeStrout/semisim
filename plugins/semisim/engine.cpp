@@ -106,6 +106,22 @@ Device::Device(const std::vector<Column>& columns_, const std::vector<double>& h
 	workFn.assign(N, 0);
 }
 
+int Device::SeparatorCells() const {
+	if (columns.empty()) return 0;
+	double x0 = columns[0].x0, x1 = x0, y0 = columns[0].y0, y1 = y0;
+	for (const Column& c : columns) {
+		x0 = std::min(x0, c.x0); x1 = std::max(x1, c.x0 + c.wx);
+		y0 = std::min(y0, c.y0); y1 = std::max(y1, c.y0 + c.wy);
+	}
+	double xm = (x0 + x1) / 2, ym = (y0 + y1) / 2;
+	int nx = 0, ny = 0;    // columns the plane x = xm (y = ym) passes through
+	for (const Column& c : columns) {
+		if (c.x0 <= xm && xm < c.x0 + c.wx) nx++;
+		if (c.y0 <= ym && ym < c.y0 + c.wy) ny++;
+	}
+	return std::min(nx, ny) * Nz;
+}
+
 // Columns touch where one's right (top) edge lies on another's left (bottom)
 // edge and their extents overlap.  Edge positions are matched exactly after
 // rounding to 2^-20 LD (meshers place them on dyadic fractions of the unit).

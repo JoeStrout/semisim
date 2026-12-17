@@ -82,10 +82,18 @@ end function
 //
 // Geometry (LD), y from the row's bottom: gnd rail (metal 1) 0-3; NMOS
 // active 6-14 (W = 8); routing channel from 16, a track every 4; PMOS active
-// pa..pa+8 (W = 8), in an N-well from pa-10 to the top; N+ well tap and vdd
-// rail (metal 1) pa+12..pa+16; top pa+18.  Along x, each column is 8 wide:
-// source/drain 8, gate L = 8 (poly 10, overlapping each side by 1).  Segments
-// are 10 apart; the row has 6 at each end.
+// pa..pa+8 (W = 8), in an N-well from pa-16 to the top, pa at least 16 above
+// the NMOS; N+ well tap and vdd rail (metal 1) pa+12..pa+16; top pa+18.
+// Along x, each column is 8 wide: source/drain 8, gate L = 8 (poly 10,
+// overlapping each side by 1).  Segments are 10 apart; the row (and so the
+// N-well) has 16 at each end.
+//
+// The 16s (ROW.wellMargin, nGap, margin) matter: the N-well is doped only 1,
+// and at VDD = 40 VT its junction with the substrate depletes about 8 LD into
+// it, and a P+ region's about 7 more.  With 10, holes punch through the well
+// from the PMOS sources to the substrate: an inverter's supply current with
+// its input low was 26 (its NMOS's on-current is about 40), and its high
+// output 37.2.  With 16, 0.02 and 39.99.
 //
 // Wiring: every source/drain and gate contact on a signal net gets a
 // vertical metal-1 strip (4 wide).  A net with one strip needs nothing more;
@@ -99,7 +107,7 @@ end function
 // two names joined by a jumper: e.g. "clk" for NMOS gates and "clk'" for
 // PMOS gates.
 
-ROW = {"nA": 6, "W": 8, "track0": 16, "pitch": 4, "tw": 2, "gap": 10, "margin": 6, "col": 8}
+ROW = {"nA": 6, "W": 8, "track0": 16, "pitch": 4, "tw": 2, "gap": 10, "margin": 16, "col": 8, "wellMargin": 16, "nGap": 16}
 
 // Lay the row out: returns a map with the placements, tracks and sizes (no
 // painting).  Null on error (printed).
@@ -232,7 +240,7 @@ planRow = function(spec)
 	for net in track.indexes
 		plan.trackY[net] = ROW.track0 + ROW.pitch * track[net]
 	end for
-	plan.pa = 34
+	plan.pa = ROW.nA + ROW.W + ROW.nGap + ROW.wellMargin
 	if ROW.track0 + ROW.pitch * t + 2 > plan.pa then plan.pa = ROW.track0 + ROW.pitch * t + 2
 	plan.height = plan.pa + 18
 	return plan
@@ -245,7 +253,7 @@ paintRow = function(df, plan, x0, y0, pins)
 	pA = pa; pB = pa + ROW.W
 	W = plan.width
 	// N-well with tap, and the rails
-	box df, x0, x0 + W, pa - 10, y0 + plan.height, ["si1", "si2"], "n"
+	box df, x0, x0 + W, pa - ROW.wellMargin, y0 + plan.height, ["si1", "si2"], "n"
 	box df, x0, x0 + W, pa + 12, pa + 16, "si1", "N"
 	contact df, x0 + 1, x0 + W - 1, pa + 13, pa + 15, true
 	box df, x0, x0 + W, pa + 12, pa + 16, "m1", "m"

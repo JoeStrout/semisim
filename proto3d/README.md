@@ -31,6 +31,8 @@ each a stack of the same z rows, so the mesh is fine only near feature edges.
   (the standard layer stack, and a CMOS cell-row router). `show_design.ms` prints a
   design's layers; `tests_designs.ms` simulates each design and checks its behavior.
 - `tests3d.ms`: the tests below. `tests_columns.ms`: column meshes (below).
+- `bench_coarse.ms`, `bench_solver.ms`: the cost of whole-volume designs on column
+  meshes, and sparse LU against tiles (below).
 - `dumpjac.ms`: writes Newton Jacobians from 3D devices for the solver benchmark in
   `bench/` (see `bench/README.md`).
 - `scale3d.ms`: cost against device size, on arrays of 3D CMOS inverters
@@ -83,7 +85,82 @@ On the 2x2 inverter array the column mesh has 137k cells against 230k, and a tim
 took 2.5 s against 7.8 s (`scale3d.ms`; see `bench/README.md`); with float32 tile
 factors and a better refactoring rule, about 1 s, and DC 21 s.
 
-## Tests (`tests3d.ms`)
+### Coarse columns far from the features (`bench_coarse.ms`)
+
+A design in the standard 256 x 256 volume is mostly empty substrate. So the columns
+grow fast there: beyond `farFrom` (4) LD from the nearest edge, their size grows at
+`growFar` (1) per LD instead of `grow` (0.3), up to `hmaxXY` (64). Before, it was
+`grow` everywhere, up to 8 (`growFar` null, `hmaxXY` 8). That change leaves
+`tests_columns.ms` exactly as it was: its devices have no room to coarsen. With the
+designs' coarse settings otherwise (`hEdgeX` 1, `hSurf` 0.5, `hJunc` 2, `hmaxOx` 3,
+`hmaxZ` 6), the whole volume:
+
+| Design | Before | Coarse far field | Answers |
+|---|---|---|---|
+| `nmos` | 21.7k cells, solve 2.2 s | 7.4k, 0.7 s | Ion 40.5953 / 40.5904, Ioff the same |
+| `inverter` | 64.2k, 8.9 s | 43.5k, 6.7 s | y(14) 34.3141 / 34.3139 |
+| `d_flipflop` | 274k, 249 s | 255k, 179 s | (DC is bistable: cost only) |
+
+So the far field is now nearly free, and the answers don't change in the fourth or
+fifth digit. What's left is the region around the features. Each column carries every z row
+(14-20), and wires in metal 1 and 2 split columns as finely as transistor edges do.
+Meshing the whole volume in script takes 2-7 s, which is now most of a small device's
+time.
+
+Two things the benchmark found:
+
+- **Cropping changes the physics.** A boundary 2 LD beyond the features (no flux
+  through it) is a mirror: an NMOS (W = 8) carries 62.5 instead of 40.6, since there's
+  no body silicon beyond the channel's side edges for the gate's fringe field to
+  deplete. It converges with 8 LD of margin. `designMOSFET` has the same 2 LD margin,
+  so the narrow-width numbers below were measured against such a mirror. They
+  probably overstate the current; not rechecked. A crop also hid a
+  punch-through leak in the first CMOS layouts (see `layout.ms`).
+- **The automatic linear solver** (below) took sparse LU up to 50k cells. On these
+  meshes, LU is already the slower at 15-20k.
+
+### Choosing the linear solver (`bench_solver.ms`)
+
+With `linear` 0, the engine picks sparse LU or GMRES with tiles for a 3D mesh. It used
+the cell count (tiles above 50k cells). But LU's cost depends far more on the mesh's
+separator, the cells a plane across it cuts, than on its size. Nested dissection
+factors the separators last, and densely. The engine now estimates the separator as
+the columns that the planes x = middle and y = middle pass through (the fewer of the
+two), times the rows. It takes tiles when that exceeds `tilesAbove` (`setSolver`,
+default 500). `status` reports it as `separator`.
+
+`bench_solver.ms` times both solvers on each mesh: DC (a bias continuation), then a
+transient (a 10-step input ramp and 5 longer steps). Total seconds, sorted by
+separator:
+
+| Mesh | Cells | Separator | Sparse LU | Tiles |
+|---|---|---|---|---|
+| two inverters in a row (`designInverterArray(2, 1)`, columns) | 59.4k | 63 | **18.5** | 28.8 |
+| one inverter (columns) | 29.5k | 126 | **8.8** | 11.9 |
+| NMOS, `designMOSFET` (columns) | 11.2k | 272 | **1.6** | 2.9 |
+| NMOS, `designMOSFET` (tensor) | 14.7k | 306 | **2.7** | 4.1 |
+| NMOS, W = 16 (columns) | 15.9k | 323 | **2.9** | 3.9 |
+| one inverter (tensor) | 43.1k | 378 | 19.8 | 19.3 |
+| `nmos` design, whole volume | 14.9k | 646 | 4.7 | **4.2** |
+| `pmos`, whole volume, coarse | 21.5k | 816 | 7.1 | **6.0** |
+| `npn`, whole volume | 18.9k | 840 | 7.6 | **6.7** |
+| `diode_p`, whole volume, coarse | 19.1k | 864 | 7.2 | **5.7** |
+| `inverter`, whole volume, coarse | 43.5k | 972 | 21.5 | **14.5** |
+| `nand2`, whole volume, coarse | 65.3k | 1320 | 45.2 | **23.8** |
+| `pmos`, whole volume | 46.0k | 1512 | 29.6 | **17.2** |
+| `diode_p`, whole volume | 41.0k | 1554 | 28.3 | **14.6** |
+| `inverter`, whole volume | 111k | 1800 | 129 | **46** |
+| `nand2`, whole volume | 173k | 2464 | 285 | **84** |
+
+The winner changes once, between separators of 378 and 646, while by cell count the
+two solvers trade places three times. A long, thin mesh factors cheaply however many
+cells it has, and a square one doesn't. At 500 the automatic choice picks the faster
+solver on every mesh here. The 50k-cell rule lost by up to 2x (`pmos`,
+`diode_p`) and picked tiles for the 59k-cell row, which LU solves 1.6x faster.
+Tiles' speed also depends on how many unknowns sit idle, so a transient-heavy run
+may favor them somewhat sooner.
+
+## Tests (`tests3d.ms`)## Tests (`tests3d.ms`)
 
 About 70 s. All in float64.
 

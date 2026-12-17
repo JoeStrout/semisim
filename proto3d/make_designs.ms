@@ -41,7 +41,9 @@ end function
 // Transistors
 
 // MOSFET, L = 8, W = 8: source x 0-8, channel 8-16, drain 16-24; active
-// y 0-8; gate poly 7-17.  The PMOS sits in an N-well with a body tap.
+// y 0-8; gate poly 7-17.  The PMOS sits in an N-well with a body tap; its
+// P+ regions are 16 LD from the well's edges (the well, doped 1, depletes
+// about 8 LD in from each side at 40 VT, so 10 punches through).
 mosfet = function(kind)
 	if kind == "n" then
 		df = layout.newDesign("NMOS transistor, L = 8, W = 8", 4, "body")
@@ -50,7 +52,7 @@ mosfet = function(kind)
 	else
 		df = layout.newDesign("PMOS transistor in an N-well, L = 8, W = 8", 4, "sub")
 		d = Dev.make(df, 24, 8)
-		d.box -10, 34, -10, 20, ["si1", "si2"], "n"
+		d.box -16, 40, -16, 22, ["si1", "si2"], "n"
 		d.box 0, 24, 12, 16, "si1", "N"
 		d.contact 1, 23, 13, 15
 		d.pin "body", 1, 23, 13, 15
@@ -191,7 +193,7 @@ end function
 add "diode_p", function
 	df = layout.newDesign("Diode: P+ in an N-well", 4, "sub")
 	d = Dev.make(df, 16, 24)
-	d.box -10, 26, -10, 34, ["si1", "si2"], "n"
+	d.box -16, 32, -16, 30, ["si1", "si2"], "n"
 	d.box 0, 16, 0, 16, "si1", "P"
 	d.contact 2, 14, 2, 14
 	d.pin "anode", 2, 14, 2, 14
@@ -298,8 +300,7 @@ end function
 
 //----------------------------------------------------------------------
 names = order
-args = []
-if globals.hasIndex("shellArgs") then args = shellArgs[1:]
+args = shellArgs[1:]
 if args.len > 0 then names = args
 
 dir = file.child(file.curdir, "designs")
