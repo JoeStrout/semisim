@@ -593,9 +593,10 @@ end function
 // chains of stages (along x).  Each inverter is design2d's (inverterLayout),
 // W wide in y, with its own N-well extending margin beyond the transistors;
 // rows are gapY apart (P substrate between).  Row r's stage k drives net
-// "r<r>n<k+1>" from "r<r>n<k>"; every row's first input is net "in".
+// "r<r>n<k+1>" from "r<r>n<k>"; every row's first input is net "in" (or,
+// with separateInputs, row r's is "in<r>").
 // Nets are labels (ideal wires), as in design2d's ring.
-designInverterArray = function(stages=2, rows=2, L=8, W=8, unit=1, gap=8, gapY=6, nwell=3, tox=0.5)
+designInverterArray = function(stages=2, rows=2, L=8, W=8, unit=1, gap=8, gapY=6, nwell=3, tox=0.5, separateInputs=false)
 	lay = design2d.inverterLayout(L, unit, gap)
 	margin = 2
 	pitchX = lay.width + gap
@@ -610,7 +611,11 @@ designInverterArray = function(stages=2, rows=2, L=8, W=8, unit=1, gap=8, gapY=6
 		yw0 = r * pitchY; y0 = yw0 + margin; y1 = y0 + W; yw1 = y1 + margin
 		for k in range(0, stages - 1)
 			x0 = k * pitchX
-			if k == 0 then inName = "in" else inName = "r" + r + "n" + k
+			inName = "r" + r + "n" + k
+			if k == 0 then
+				inName = "in"
+				if separateInputs then inName = "in" + r
+			end if
 			outName = "r" + r + "n" + (k + 1)
 			d.paint x0 + lay.xw, x0 + lay.width, yw0, yw1, ["si1", "si2"], "si", nwell
 			paintMOSFET3 d, x0 + lay.xn, y0, y1, "n", L, "gnd", inName, outName, lay.well

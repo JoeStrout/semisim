@@ -86,6 +86,10 @@ struct Params {
 	// log densities, floating-node voltages), scaled by the ratio of the steps.
 	bool predict = false;
 	int tileOverlap = 2;      // tiles: columns of overlap on each side
+	// Tiles: leave out tiles whose residual is already below tol (idle
+	// regions), solving and refactoring only the rest.
+	bool skipIdle = true;
+	double idleTol = 0.05;    // tiles: the scaled residual under which a tile is idle (0: tol)
 	int tileRefactorIters = 20;  // tiles: refactor once stale factors have cost this many extra GMRES iterations
 	// Tiles: analyze the tiles one at a time, so that runs repeat exactly
 	// (false, the default: in parallel, a faster setup; results vary from
@@ -257,12 +261,22 @@ private:
 	// The tile solver's Newton step (engine.cpp), and what it keeps with the
 	// tile factors
 	bool TileStep(std::vector<std::vector<double>>& rhs, const std::vector<std::vector<double>>& Crow,
-	              const std::vector<double>& D, const std::vector<double>& G, std::vector<double>& dv,
-	              bool refactor, bool transient);
+	              const std::vector<double>& D, const std::vector<double>& G, const std::vector<double>& Cap,
+	              std::vector<double>& dv, bool refactor, bool first, bool transient);
 	std::vector<std::vector<std::pair<long, double>>> tileY, tileC;   // sparse
 	std::vector<double> tileS;
 	int tileIters0 = 0;                    // GMRES iterations with fresh tile factors
 	int tileExtraIters = 0;                // GMRES iterations beyond tileIters0 since then
+	// The active unknowns (idle tiles' are left out), each unknown's place
+	// among them (-1: idle), and scratch vectors
+	std::vector<long> tileAct, tilePos;
+	std::vector<double> faceBern;          // Newton: each face's Bern(u), Bern(-u) and derivatives
+	std::vector<double> tileXf, tileRf, tileZf;
+	bool tileYValid = false;
+	std::vector<uint8_t> tileNodeAct;      // floating nodes being solved (the rest idle)
+public:
+	long tileActive = 0;                   // active unknowns in the last tile step
+private:
 public:
 	// Strips the Newton solver uses at present (after the first solve).
 	int StripCount() const { return params.single ? sf.StripCount() : sd.StripCount(); }

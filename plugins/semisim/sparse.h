@@ -432,6 +432,24 @@ struct AccelerateLU {
 			SparseSolve(num, d, (void*)ws.data());
 		}
 	}
+	// Solve for m right-hand sides at once (column-major, leading dimension
+	// n): one pass over the factors.
+	void SolveMulti(double* X, int m) __attribute__((availability(macos, introduced=15.5))) {
+		int n = (int)A.structure.columnCount;
+		size_t need = single ? numF.solveWorkspaceRequiredStatic + m * numF.solveWorkspaceRequiredPerRHS
+		                     : num.solveWorkspaceRequiredStatic + m * num.solveWorkspaceRequiredPerRHS;
+		std::vector<double> w(need / sizeof(double) + 2);
+		if (single) {
+			std::vector<float> XF((size_t)n * m);
+			for (size_t i = 0; i < XF.size(); i++) XF[i] = (float)X[i];
+			DenseMatrix_Float d = {n, m, n, SparseAttributes_t(), XF.data()};
+			SparseSolve(numF, d, (void*)w.data());
+			for (size_t i = 0; i < XF.size(); i++) X[i] = XF[i];
+		} else {
+			DenseMatrix_Double d = {n, m, n, SparseAttributes_t(), X};
+			SparseSolve(num, d, (void*)w.data());
+		}
+	}
 	size_t FactorBytes() const { return haveSym ? (single ? sym.factorSize_Float : sym.factorSize_Double) : 0; }
 	void Release() {
 		if (__builtin_available(macOS 15.5, *)) {
@@ -457,8 +475,14 @@ struct TilePreconditioner : Preconditioner {
 		AccelerateLU lu;
 		std::vector<double> work;
 		bool symbolic = false;
+		int gen = -1;                  // the generation of its factors (-1: none)
 	};
 	std::vector<Tile> tiles;
+	std::vector<int> owner;          // the tile whose own columns hold each unknown
+	// Tiles in use (empty: all).  Factor and Apply skip the others; Apply
+	// leaves their unknowns of z alone.
+	std::vector<uint8_t> active;
+	int generation = 0;              // counts Factor calls
 	bool single = true;              // float32 tile factors (set before the first Factor)
 	bool parallelSymbolic = false;   // METIS orderings in parallel: faster setup, but not repeatable
 
@@ -511,6 +535,31 @@ struct TilePreconditioner : Preconditioner {
 			for (long j = 0; j < n; j++) tl.cs[j+1] += tl.cs[j];
 			tl.work.resize(n);
 		});
+		owner.assign(A.n, -1);
+		for (int t = 0; t < (int)tiles.size(); t++) {
+			const Tile& tl = tiles[t];
+			for (size_t i = 0; i < tl.glob.size(); i++) if (tl.core[i]) owner[tl.glob[i]] = t;
+		}
+		active.clear();
+		generation = 0;
+	}
+	bool IsActive(int t) const { return active.empty() || active[t]; }
+	std::vector<int> ActiveList() const {
+		std::vector<int> v;
+		for (int t = 0; t < (int)tiles.size(); t++) if (IsActive(t)) v.push_back(t);
+		return v;
+	}
+	// Factor the active tiles whose factors are older than the last Factor
+	// (tiles that have just become active).  Returns false on failure.
+	bool FactorStale(const Csr& A) {
+		std::vector<int> todo;
+		for (int t = 0; t < (int)tiles.size(); t++) if (IsActive(t) && tiles[t].gen < generation) todo.push_back(t);
+		return FactorList(A, todo);
+	}
+	int StaleCount() const {
+		int k = 0;
+		for (int t = 0; t < (int)tiles.size(); t++) if (IsActive(t) && tiles[t].gen < generation) k++;
+		return k;
 	}
 	// Split cols (by their centers, across the longer side) until each part
 	// has at most cap columns.
@@ -532,7 +581,12 @@ struct TilePreconditioner : Preconditioner {
 		Bisect(g, hi, cap, parts);
 	}
 
+	// Factor the active tiles (a new generation).
 	bool Factor(const Csr& A) {
+		generation++;
+		return FactorList(A, ActiveList());
+	}
+	bool FactorList(const Csr& A, const std::vector<int>& list) {
 		std::atomic<bool> ok(true);
 		if (__builtin_available(macOS 15.5, *)) {
 			// The symbolic analyses (METIS orderings) one at a time, unless
@@ -545,12 +599,13 @@ struct TilePreconditioner : Preconditioner {
 				tl.symbolic = true;
 				return true;
 			};
-			if (!parallelSymbolic) for (Tile& tl : tiles) if (!symbolic(tl)) return false;
-			ParallelFor((int)tiles.size(), [&](int k) {
-				Tile& tl = tiles[k];
+			if (!parallelSymbolic) for (int k : list) if (!symbolic(tiles[k])) return false;
+			ParallelFor((int)list.size(), [&](int i) {
+				Tile& tl = tiles[list[i]];
 				if (!symbolic(tl)) { ok = false; return; }
 				for (size_t q = 0; q < tl.vals.size(); q++) tl.vals[q] = A.v[tl.from[q]];
 				if (!tl.lu.Numeric()) ok = false;
+				tl.gen = generation;
 			});
 		} else {
 			return false;
@@ -559,12 +614,41 @@ struct TilePreconditioner : Preconditioner {
 	}
 	void Apply(const double* r, double* z) override {
 		if (__builtin_available(macOS 15.5, *)) {
-			ParallelFor((int)tiles.size(), [&](int k) {
-				Tile& tl = tiles[k];
+			std::vector<int> list = ActiveList();
+			ParallelFor((int)list.size(), [&](int i) {
+				Tile& tl = tiles[list[i]];
 				long n = (long)tl.glob.size();
 				for (long i = 0; i < n; i++) tl.work[i] = r[tl.glob[i]];
 				tl.lu.Solve(tl.work.data());
 				for (long i = 0; i < n; i++) if (tl.core[i]) z[tl.glob[i]] = tl.work[i];
+			});
+		}
+	}
+	// z[k] = M^-1 r[k] for several vectors at once.  Each tile solves only
+	// the vectors that are nonzero on it (all of them in one pass over its
+	// factors); the rest give zero there.
+	void ApplyMulti(const std::vector<const double*>& r, const std::vector<double*>& z) {
+		if (__builtin_available(macOS 15.5, *)) {
+			std::vector<int> list = ActiveList();
+			const int K = (int)r.size();
+			ParallelFor((int)list.size(), [&](int i) {
+				Tile& tl = tiles[list[i]];
+				long n = (long)tl.glob.size();
+				std::vector<int> ks;
+				for (int k = 0; k < K; k++) {
+					const double* rk = r[k];
+					for (long q = 0; q < n; q++) if (rk[tl.glob[q]] != 0) { ks.push_back(k); break; }
+				}
+				for (int k = 0; k < K; k++) {
+					if (std::find(ks.begin(), ks.end(), k) != ks.end()) continue;
+					for (long q = 0; q < n; q++) if (tl.core[q]) z[k][tl.glob[q]] = 0;
+				}
+				if (ks.empty()) return;
+				int m = (int)ks.size();
+				std::vector<double> X((size_t)n * m);
+				for (int j = 0; j < m; j++) for (long q = 0; q < n; q++) X[(size_t)j*n + q] = r[ks[j]][tl.glob[q]];
+				tl.lu.SolveMulti(X.data(), m);
+				for (int j = 0; j < m; j++) for (long q = 0; q < n; q++) if (tl.core[q]) z[ks[j]][tl.glob[q]] = X[(size_t)j*n + q];
 			});
 		}
 	}
@@ -578,6 +662,7 @@ public:
 	int blockSize = 3;             // unknowns per cell (for ILU and tiles)
 	const ColumnGraph* graph = nullptr;   // the column layout (for tiles)
 	int tileSize = 24, tileOverlap = 2;
+	int builtTileSize = -1, builtTileOverlap = -1;   // what the tiles were built with
 	bool repeatable = false;       // tiles: set up so that runs repeat exactly (see TilePreconditioner)
 	double tol = 1e-8;             // GMRES relative residual (scaled system)
 	int lastIterations = 0;        // GMRES iterations in the last Solve (largest over its right-hand sides)
@@ -606,8 +691,29 @@ public:
 #endif
 	}
 
-	void Clear() { tri.clear(); }
-	inline void Add(long i, long j, double v) { tri.push_back({(int)i, (int)j, v}); }
+	// Once a pattern is built, the adds stream straight into its values (raw)
+	// as long as they come in the same order as the adds it was built from;
+	// a different add falls back to triplets.
+	void Clear() {
+		streaming = !keys.empty() && raw.size() == A.v.size() && !raw.empty();
+		if (streaming) {
+			cursor = 0;
+			std::fill(raw.begin(), raw.end(), 0.0);
+			if (tri.capacity()) std::vector<Triplet>().swap(tri);
+		} else {
+			tri.clear();
+		}
+	}
+	inline void Add(long i, long j, double v) {
+		if (streaming) {
+			if (cursor < keys.size() && keys[cursor].first == i && keys[cursor].second == j) {
+				raw[slot[cursor++]] += v;
+				return;
+			}
+			Unstream();
+		}
+		tri.push_back({(int)i, (int)j, v});
+	}
 
 	// Factor the assembled matrix of order n.  colScale (length n, or null)
 	// scales the unknowns.  Returns false if the factorization failed.
@@ -623,13 +729,20 @@ public:
 	// pattern has changed (the caller must then refactor).
 	bool Assemble(long n, const double* colScale, bool keepScale = false) {
 		int kind = UsesTiles() ? 2 : UsesDirect() ? 1 : 0;
-		if (n != A.n || kind != patKind || !SamePattern()) {
+		bool tilesChanged = kind == 2 && (tileSize != builtTileSize || tileOverlap != builtTileOverlap);
+		if (streaming && cursor != keys.size()) Unstream();
+		if (n != A.n || kind != patKind || tilesChanged || !(streaming || SamePattern())) {
+			if (streaming) Unstream();
 			if (keepScale) return false;
 			BuildPattern(n, kind);
 		}
 		// values, scaled
-		std::fill(A.v.begin(), A.v.end(), 0.0);
-		for (size_t t = 0; t < tri.size(); t++) A.v[slot[t]] += tri[t].v;
+		if (streaming) {
+			std::copy(raw.begin(), raw.end(), A.v.begin());
+		} else {
+			std::fill(A.v.begin(), A.v.end(), 0.0);
+			for (size_t t = 0; t < tri.size(); t++) A.v[slot[t]] += tri[t].v;
+		}
 		if (keepScale) {
 			for (long i = 0; i < n; i++) for (long k = A.rp[i]; k < A.rp[i+1]; k++) A.v[k] *= rs[i] * cs[A.ci[k]];
 			return true;
@@ -706,12 +819,33 @@ public:
 #endif
 		return ilu;
 	}
+#ifdef __APPLE__
+	TilePreconditioner* TilePre() { return patKind == 2 ? &tiles : nullptr; }
+#else
+	void* TilePre() { return nullptr; }
+#endif
 
 private:
 	struct Triplet { int i, j; double v; };
 	std::vector<Triplet> tri;
 	std::vector<std::pair<int, int>> keys;     // the (i, j) sequence the pattern was built from
 	std::vector<long> slot;                    // each Add's entry in A
+	std::vector<double> raw;                   // streamed values, unscaled (see Clear)
+	bool streaming = false;
+	size_t cursor = 0;                         // streaming: the next add
+	// Leave streaming: the adds so far become triplets (each entry's sum on
+	// its first add, zeros on the rest).
+	void Unstream() {
+		std::vector<uint8_t> seen(raw.size(), 0);
+		tri.clear();
+		tri.reserve(keys.size());
+		for (size_t t = 0; t < cursor; t++) {
+			long q = slot[t];
+			tri.push_back({keys[t].first, keys[t].second, seen[q] ? 0.0 : raw[q]});
+			seen[q] = 1;
+		}
+		streaming = false;
+	}
 	Csr A;                                     // scaled values
 	std::vector<double> rs, cs;                // row and column scales
 	int patKind = -1;                          // 0 ILU, 1 direct, 2 tiles
@@ -754,6 +888,7 @@ private:
 		}
 		for (long i = 0; i < n; i++) A.rp[i+1] += A.rp[i];
 		A.v.assign(A.ci.size(), 0.0);
+		raw.assign(A.ci.size(), 0.0);
 		patKind = kind;
 		symbolicDone = false;
 #ifdef __APPLE__
@@ -761,6 +896,7 @@ private:
 		if (kind == 2) {
 			tiles.parallelSymbolic = !repeatable;
 			tiles.Build(A, *graph, blockSize, tileSize, tileOverlap);
+			builtTileSize = tileSize; builtTileOverlap = tileOverlap;
 			return;
 		}
 #endif

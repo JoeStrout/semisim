@@ -205,3 +205,61 @@ Tried and not kept: a GMRES tolerance of 1e-4 or 1e-5 (fewer Newton
 iterations, 34 and 32, but 25 s and 31 s); scaling the floating-node rows
 of the bordered system (no change); larger first continuation steps
 (`--dcstep` 8: 22 s; 20: 19 s; 40: fails once, 52 s).
+
+### Idle regions
+
+In a transient, most of a circuit sits still while one gate switches.  With
+skipIdle (the default), each time step's first Newton iteration marks a tile
+active when any of its own unknowns has a scaled residual above idleTol
+(default 0.05); later iterations can only add tiles.  GMRES then solves only
+the active unknowns (the idle ones are fixed boundaries), and only the
+active tiles are factored and applied.  A floating node is solved only when
+its own charge is out of balance (its residual over its capacitance, as a
+voltage, above idleTol), and then so are all the tiles it touches: moving a
+node while its contacts stay fixed goes badly wrong.  DC solves everything.
+
+`scale3d.ms 4 2 --columns --one` (4 rows of 2 inverters, 32 tiles; only row
+0's input ramps), per time step:
+
+| options             | ramp   | held   | active    | r0n2 at end |
+|---------------------|--------|--------|-----------|-------------|
+| --noskip            | 2.53 s | 2.79 s | 100%      | -4.04       |
+| --idle 0.05         | 1.54 s | 1.96 s | 36%, 44%  | -4.17       |
+| --idle 0.2          | 1.21 s | 1.80 s | 23%, 37%  | -5.29       |
+| --tile 12 --idle 0.05 | 1.25 s | 1.72 s | 25%, 32% | -4.48     |
+
+The gain is smaller than the active fraction suggests: idle boundaries cost
+some extra Newton and GMRES iterations, and assembly is still done for the
+whole device.  idleTol 0.2 drifts by more than 1 VT; 0.05 stays near the
+full solve.  Smaller tiles idle more but make DC (which solves everything)
+much slower: 239 s for tile 12 against 94 s for 24.
+
+Where a time step goes (4x2 --one, per step: about 4.3 Newton and 48 GMRES
+iterations): assembly 0.24-0.28 s, factoring 0.27 s, solve 0.84 s.  Of the
+solve, GMRES was about 0.6 s and the Schur setup (Y = M^-1 B, one tile sweep
+per floating node, redone whenever the active set changes, about every
+other Newton iteration) about 0.2 s.  Assembly is only about 17%, so
+assembling only the active tiles could save at most about 0.15 s per step.
+
+- Tiles of 12 (or 16) for the time steps only (`--ttile`, after DC at 24):
+  25% active against 37%, but 73 GMRES iterations per step against 48; no
+  faster (1.45 s against 1.42 s).
+- Y in one sweep: each tile solves all the floating nodes' columns at once
+  (one multi-RHS SparseSolve), and only those that are nonzero on it (B is
+  nonzero only beside a node's contacts).  Y's setup 60-120 ms to about
+  11 ms; with `--repeatable`, the same iterations and outputs, and the
+  solve per step 1.03 s to 0.82 s (ramp), 1.21 s to 0.96 s (held).
+- Assembly: adds now stream straight into the matrix values through the
+  pattern's slot map (falling back to triplets if the add sequence ever
+  differs), and the Bernoulli functions are computed for all faces first,
+  in parallel (2 expm1 per face instead of 4).  Both give bitwise the same
+  matrix.  The keepScale reassembly per iteration 12 to 6 ms; the
+  Bernoulli functions 1 ms.  What remains (about 35 ms per Newton
+  iteration on 4x2) is the serial face loop's scattered adds, about 20 per
+  face; parallelizing it needs a face coloring or a gather pass.
+
+Together, 4x2 --one: 1.42-1.65 s per step to 1.29 s (ramp), 1.68-1.9 s to
+1.50 s (held), on a machine with other load (load average 14-22), so
+the times are rough.  `repeatable` turned out not to repeat exactly:
+the same build gave 58 and 59 DC Newton iterations.
+

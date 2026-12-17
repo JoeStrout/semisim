@@ -149,6 +149,44 @@ check "DC output within 0.1 VT", abs(a.dc - b.dc) < 0.1
 check "output after the ramp within 1 VT (" + fmt(b.final - a.final) + ")", abs(a.final - b.final) < 1
 check "fewer cells (" + fmt(b.N / a.N, 3) + "x)", b.N < a.N
 
+//----------------------------------------------------------------------
+print
+print "5. Tiles and idle regions: two rows of one inverter, only row 0 switching"
+des = design3d.designInverterArray(1, 2, 8, 8, 1, 8, 6, 3, 0.5, true)
+runs = {}
+for kind in ["direct", "tiles", "tiles, idle skipped"]
+	d = des.meshColumns
+	d.setFloating "r0n1"
+	d.setFloating "r1n1"
+	opts = {"tol": 1e-3, "reuse": 0.5, "linearTol": 1e-3, "predict": 1}
+	if kind == "direct" then
+		opts.linear = 2
+	else
+		opts.linear = 4
+		opts.tileSize = 12
+		opts.skipIdle = (kind != "tiles")
+	end if
+	semisim.setSolver d.handle, opts
+	d.solveDC {"vdd": 40}
+	activeMin = 1
+	for k in range(1, 10)
+		d.setBias "in0", 4 * k
+		d.step 4
+		st = semisim.status(d.handle)
+		frac = st.activeUnknowns / d.size.unknowns
+		if kind != "direct" and frac < activeMin then activeMin = frac
+	end for
+	runs[kind] = {"r0": d.nodes.r0n1.v, "r1": d.nodes.r1n1.v, "active": activeMin, "tiles": st.tiles}
+	print "  " + kind + ": r0n1 " + fmt(d.nodes.r0n1.v) + ", r1n1 " + fmt(d.nodes.r1n1.v) +
+	  "; fewest active unknowns " + fmt(100 * activeMin, 3) + "% (" + st.tiles + " tiles)"
+end for
+a = runs.direct; b = runs.tiles; c = runs["tiles, idle skipped"]
+check "tiles: outputs within 0.5 VT of direct LU", abs(b.r0 - a.r0) < 0.5 and abs(b.r1 - a.r1) < 0.5
+check "idle skipped: outputs within 0.5 VT of direct LU", abs(c.r0 - a.r0) < 0.5 and abs(c.r1 - a.r1) < 0.5
+check "idle skipped: row 0 switched (" + fmt(c.r0) + ") and row 1 did not (" + fmt(c.r1) + ")", c.r0 < 20 and c.r1 > 20
+check "idle skipped: some tiles idle (fewest active: " + fmt(100 * c.active, 3) + "%)", c.active < 1
+check "all active without skipping", b.active == 1
+
 print
 if failures == 0 then
 	print "All passed."

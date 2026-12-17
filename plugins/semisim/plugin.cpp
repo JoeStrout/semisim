@@ -133,6 +133,8 @@ static semisim::Params ReadParams(Value vp) {
 	params.tileOverlap = (int)DictNumber(d, "tileOverlap", params.tileOverlap).DoubleValue();
 	params.tileRefactorIters = (int)DictNumber(d, "tileRefactorIters", params.tileRefactorIters).DoubleValue();
 	params.maxDphi = DictNumber(d, "maxDphi", params.maxDphi).DoubleValue();
+	params.skipIdle = DictNumber(d, "skipIdle", params.skipIdle ? 1 : 0).DoubleValue() != 0;
+	params.idleTol = DictNumber(d, "idleTol", params.idleTol).DoubleValue();
 	params.repeatable = DictNumber(d, "repeatable", params.repeatable ? 1 : 0).DoubleValue() != 0;
 	params.predict = DictNumber(d, "predict", 0).DoubleValue() != 0;
 	return params;
@@ -200,7 +202,7 @@ void FillDevice(ValueDict& m) {
 		"Make a device: column widths hx, row heights hz, and per cell (c = (ix*Ny + iy)*Nz + iz) a material "
 		"(\"si\", \"ox\", \"vac\" or \"metal\"), net doping, node name (metal; null for none) and "
 		"work-function offset; params is an optional map of ni, mun, mup, tau, single, threads, tol, reuse, "
-		"linear, linearTol, maxDphi, tileSize, tileOverlap, tileRefactorIters, repeatable (see setSolver), and hy: "
+		"linear, linearTol, maxDphi, skipIdle, idleTol, tileSize, tileOverlap, tileRefactorIters, repeatable (see setSolver), and hy: "
 		"a list of depths (y) for a 3D device (default [1]: a 2D slice of unit depth).  Labels the metal "
 		"into nodes and solves equilibrium; returns the device"));
 
@@ -383,6 +385,7 @@ void FillDevice(ValueDict& m) {
 		d.SetValue("gmresIterations", Value((double)dev->LastLinearIterations()));
 		d.SetValue("tiles", Value((double)dev->TileCount()));
 		d.SetValue("gmresTotal", Value((double)dev->gmresTotal));
+		d.SetValue("activeUnknowns", Value((double)dev->tileActive));
 		return IntrinsicResult(DynamicMap(d));
 	});
 	m.SetValue("status", WithNote(f,
@@ -393,7 +396,8 @@ void FillDevice(ValueDict& m) {
 		"iterations and factorizations) and lastFactors (factorizations in the last Newton call); "
 		"with Gummel, iterCount counts outer iterations and linearCount the scalar linear solves; "
 		"solver (\"band\", \"sparse LU\", \"tiles\" or \"GMRES+ILU\"), gmresIterations (in the last solve), "
-		"gmresTotal (cumulative, tiles) and tiles (the tile count)"));
+		"gmresTotal (cumulative, tiles), tiles (the tile count) and activeUnknowns (tiles: unknowns solved in the last "
+		"iteration, the rest idle)"));
 
 	f = Intrinsic::Create("");
 	f.AddParam("dev");
@@ -461,6 +465,8 @@ void FillDevice(ValueDict& m) {
 		p.tileOverlap = (int)DictNumber(d, "tileOverlap", p.tileOverlap).DoubleValue();
 		p.tileRefactorIters = (int)DictNumber(d, "tileRefactorIters", p.tileRefactorIters).DoubleValue();
 		p.maxDphi = DictNumber(d, "maxDphi", p.maxDphi).DoubleValue();
+		p.skipIdle = DictNumber(d, "skipIdle", p.skipIdle ? 1 : 0).DoubleValue() != 0;
+		p.idleTol = DictNumber(d, "idleTol", p.idleTol).DoubleValue();
 		p.repeatable = DictNumber(d, "repeatable", p.repeatable ? 1 : 0).DoubleValue() != 0;
 		p.predict = DictNumber(d, "predict", p.predict ? 1 : 0).DoubleValue() != 0;
 		Value vd = d.Lookup(Value(String("dumpPath")), Value::Null);
@@ -482,6 +488,8 @@ void FillDevice(ValueDict& m) {
 		"2 sparse (direct LU where available, else GMRES + ILU), 3 GMRES + ILU, 4 GMRES + tiles), linearTol "
 		"(GMRES tolerance, default 1e-8), tileSize and tileOverlap (tile columns, default 24 and 2), "
 		"maxDphi (Newton's largest potential change per iteration, VT, default 4), "
+		"skipIdle (tiles, in transients: 1, the default, solves only the tiles whose scaled residual is above "
+		"idleTol (default 0.05; 0: tol), leaving the rest fixed; 0: all), "
 		"tileRefactorIters (refactor the tiles once stale factors have cost this many extra GMRES iterations, default 20), "
 		"repeatable (1: set up the tiles one at a time so runs repeat exactly; 0, the default: in parallel, faster), "
 		"predict (1: start each time step from the last step's changes, extrapolated); and, "

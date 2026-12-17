@@ -41,6 +41,15 @@ double BernD(double x) {
 	return b * (1 - b) / x - b;
 }
 
+// Bern(u), Bern(-u) and their derivatives (as Bern and BernD give them, from
+// two expm1 instead of four)
+static inline void BernAll(double u, double* out) {
+	double bp = Bern(u), bm = Bern(-u);
+	out[0] = bp; out[1] = bm;
+	out[2] = std::fabs(u) < 1e-3 ? -0.5 + u/6 : bp * (1 - bp) / u - bp;
+	out[3] = std::fabs(u) < 1e-3 ? -0.5 - u/6 : bm * (1 - bm) / -u - bm;
+}
+
 void Neutral(double C, double ni, double& n, double& p) {
 	double ni2 = ni * ni;
 	if (C >= 0) {
@@ -377,41 +386,60 @@ int Device::SolveEquilibrium(int maxIter, double tol) {
 }
 
 //----------------------------------------------------------------------
-// The tile solver's Newton step: GMRES on the whole bordered system
+// The tile solver's Newton step: GMRES on the bordered system
 //     [A B] [dx]   [R]        A: cells (scaled by the sparse solver)
 //     [C D] [dv] = [-G]       v: floating-node voltages
 // preconditioned by the tiles for A and, for the nodes, the Schur complement
-// S = D - C Y with Y = M^-1 B (M: the tile preconditioner), both from the last
-// refactorization.
+// S = D - C Y with Y = M^-1 B (M: the tile preconditioner), kept until the
+// tile factors or the active tiles change.
+//
+// Idle tiles (params.skipIdle): at a solve's first iteration, only the
+// tiles whose own cells have a scaled residual above the Newton tolerance
+// are active, and later iterations add any tile whose residual rises above
+// it.  The rest keep their values (dx = 0: fixed boundaries for the active
+// cells), and are neither solved nor refactored.  GMRES works on the active
+// unknowns (and the nodes) only.
 
 namespace {
 // A sparse vector: (index, value) pairs.
 typedef std::vector<std::pair<long, double>> SparseVec;
-SparseVec Sparsify(const std::vector<double>& v) {
-	SparseVec out;
-	for (long i = 0; i < (long)v.size(); i++) if (v[i] != 0) out.push_back({i, v[i]});
-	return out;
-}
 
+// The bordered operator on the active unknowns: x and y hold act.size()
+// cell unknowns (compressed), then K node voltages.  xf is a full-length
+// scratch vector, zero outside act.
 struct Bordered {
-	long n, M; int K;
+	long n, na; int K;
 	const Csr* A;
-	const std::vector<SparseVec>* B;   // scaled columns
-	const std::vector<SparseVec>* C;   // scaled rows
+	const std::vector<long>* act;
+	const std::vector<SparseVec>* B;   // scaled columns (compressed indices)
+	const std::vector<SparseVec>* C;   // scaled rows (full indices, active columns)
 	const std::vector<double>* D;
+	std::vector<double>* xf;
 	void MatVec(const double* x, double* y) const {
-		A->MatVec(x, y);
-		const double* v = x + M;
-		for (int k = 0; k < K; k++) {
-			double vk = v[k];
-			if (vk != 0) for (auto& e : (*B)[k]) y[e.first] += e.second * vk;
-		}
+		const long* ac = act->data();
+		double* f = xf->data();
+		ParallelRange(na, [&](long lo, long hi) { for (long i = lo; i < hi; i++) f[ac[i]] = x[i]; }, 16384);
+		const long* rp = A->rp.data(); const int* ci = A->ci.data(); const double* v = A->v.data();
+		ParallelRange(na, [&](long lo, long hi) {
+			for (long i = lo; i < hi; i++) {
+				long r = ac[i];
+				double s = 0;
+				for (long k = rp[r]; k < rp[r+1]; k++) s += v[k] * f[ci[k]];
+				y[i] = s;
+			}
+		}, 16384);
+		const double* vv = x + na;
 		for (int k = 0; k < K; k++) {
 			double s = 0;
-			for (auto& e : (*C)[k]) s += e.second * x[e.first];
-			for (int j = 0; j < K; j++) s += (*D)[k*K + j] * v[j];
-			y[M + k] = s;
+			for (auto& e : (*C)[k]) s += e.second * f[e.first];
+			for (int j = 0; j < K; j++) s += (*D)[k*K + j] * vv[j];
+			y[na + k] = s;
 		}
+		for (int k = 0; k < K; k++) {
+			double vk = vv[k];
+			if (vk != 0) for (auto& e : (*B)[k]) y[e.first] += e.second * vk;
+		}
+		ParallelRange(na, [&](long lo, long hi) { for (long i = lo; i < hi; i++) f[ac[i]] = 0; }, 16384);
 	}
 };
 
@@ -439,35 +467,46 @@ bool DenseSolve(int K, std::vector<double> S, double* b) {
 	return true;
 }
 
+// The preconditioner on the active unknowns: the tiles (through full-length
+// scratch vectors rf, zf; rf zero outside act), then the nodes' Schur
+// complement.
 struct BorderedPre : Preconditioner {
-	long M; int K;
+	long na; int K;
 	Preconditioner* tiles;
-	const std::vector<SparseVec>* Y;   // M^-1 B (scaled; nonzero near each node)
-	const std::vector<SparseVec>* C;   // C rows (scaled) when Y was made
+	const std::vector<long>* act;
+	const std::vector<long>* pos;      // compressed index of each unknown (-1: idle)
+	const std::vector<SparseVec>* Y;   // M^-1 B (full indices, active entries)
+	const std::vector<SparseVec>* C;   // C rows when Y was made
 	const std::vector<double>* S;
+	std::vector<double>* rf;
+	std::vector<double>* zf;
 	bool ok = true;
 	void Apply(const double* r, double* z) override {
-		tiles->Apply(r, z);
+		const long* ac = act->data();
+		double* R = rf->data();
+		double* Z = zf->data();
+		ParallelRange(na, [&](long lo, long hi) { for (long i = lo; i < hi; i++) R[ac[i]] = r[i]; }, 16384);
+		tiles->Apply(R, Z);
+		ParallelRange(na, [&](long lo, long hi) { for (long i = lo; i < hi; i++) { z[i] = Z[ac[i]]; R[ac[i]] = 0; } }, 16384);
 		if (K == 0) return;
 		std::vector<double> t(K);
 		for (int k = 0; k < K; k++) {
-			double s = r[M + k];
-			for (auto& e : (*C)[k]) s -= e.second * z[e.first];
+			double s = r[na + k];
+			for (auto& e : (*C)[k]) s -= e.second * Z[e.first];
 			t[k] = s;
 		}
 		if (!DenseSolve(K, *S, t.data())) ok = false;
 		for (int k = 0; k < K; k++) {
-			for (auto& e : (*Y)[k]) z[e.first] -= e.second * t[k];
-			z[M + k] = t[k];
+			for (auto& e : (*Y)[k]) z[(*pos)[e.first]] -= e.second * t[k];
+			z[na + k] = t[k];
 		}
 	}
 };
 }
 
 bool Device::TileStep(std::vector<std::vector<double>>& rhs, const std::vector<std::vector<double>>& Crow,
-                      const std::vector<double>& D, const std::vector<double>& G, std::vector<double>& dv,
-                      bool refactor, bool transient) {
-	(void)transient;
+                      const std::vector<double>& D, const std::vector<double>& G, const std::vector<double>& Cap,
+                      std::vector<double>& dv, bool refactor, bool first, bool transient) {
 	const long M = 3L * N;
 	const int K = (int)dv.size();
 	// unknowns scaled to dphi, dn/n, dp/p
@@ -477,10 +516,77 @@ bool Device::TileStep(std::vector<std::vector<double>>& rhs, const std::vector<s
 	}
 	double t0 = Now();
 	if (!refactor && (!factorsValid || !sp.Assemble(M, nullptr, true))) refactor = true;
+#ifdef __APPLE__
+	TilePreconditioner* tp = sp.TilePre();
+#else
+	void* tp = nullptr;
+#endif
 	std::vector<SparseVec> Bs(K), Cs(K);
 	for (int attempt = 0; attempt < 2; attempt++) {
+		if (refactor) sp.Assemble(M, colScale.data());
+		const std::vector<double>& rs = sp.RowScale();
+		const std::vector<double>& cs = sp.ColScale();
+		bool activeChanged = false;
+#ifdef __APPLE__
+		// Which tiles are active
+		if (tp) {
+			int T = (int)tp->tiles.size();
+			std::vector<uint8_t> act(T, 1);
+			if (params.skipIdle && transient) {
+				std::vector<double> big(T, 0.0);
+				const std::vector<double>& R = rhs[0];
+				for (long u = 0; u < M; u++) {
+					double a = std::fabs(R[u] * rs[u]);
+					int t = tp->owner[u];
+					if (t >= 0 && a > big[t]) big[t] = a;
+				}
+				double thr = params.idleTol > 0 ? params.idleTol : params.tol;
+				for (int t = 0; t < T; t++) {
+					bool was = !first && tp->IsActive(t);
+					act[t] = was || big[t] > thr;
+				}
+				// A floating node is active when its own residual is above the
+				// threshold, and then so is every tile it touches: moving a node
+				// while its contacts stay fixed goes badly wrong.  (An idle node
+				// with active contacts is fine: a fixed boundary, like a driven
+				// node.)  Its residual is its charge imbalance, so as a voltage
+				// it is G over its capacitance (not over D: D also holds its
+				// contacts' local conductance, which can be huge where the
+				// node's real conductance, through the transistors, is tiny).
+				std::vector<std::vector<int>> nodeTiles(K);
+				for (int k = 0; k < K; k++) {
+					for (long i = 0; i < M; i++) {
+						if (rhs[1+k][i] == 0 && Crow[k][i] == 0) continue;
+						int t = tp->owner[i];
+						if (t >= 0 && (nodeTiles[k].empty() || nodeTiles[k].back() != t)) nodeTiles[k].push_back(t);
+					}
+					std::sort(nodeTiles[k].begin(), nodeTiles[k].end());
+					nodeTiles[k].erase(std::unique(nodeTiles[k].begin(), nodeTiles[k].end()), nodeTiles[k].end());
+				}
+				std::vector<uint8_t> nact(K, 0);
+				for (int k = 0; k < K; k++) {
+					bool was = !first && (int)tileNodeAct.size() == K && tileNodeAct[k];
+					nact[k] = was || std::fabs(G[k]) > thr * Cap[k];
+				}
+				for (int k = 0; k < K; k++) if (nact[k]) for (int t : nodeTiles[k]) act[t] = 1;
+				if (nact != tileNodeAct) { tileNodeAct = nact; activeChanged = true; }
+			}
+			if (act != tp->active) { tp->active = act; activeChanged = true; }
+		}
+#endif
+		if (!params.skipIdle || !transient || !tp || (int)tileNodeAct.size() != K) {
+			if ((int)tileNodeAct.size() != K || std::count(tileNodeAct.begin(), tileNodeAct.end(), 0) > 0) activeChanged = true;
+			tileNodeAct.assign(K, 1);
+		}
+		// Idle nodes: dv = 0 (an identity row, no coupling)
+		std::vector<double> Dn(D), Gn(G);
+		for (int k = 0; k < K; k++) {
+			if (tileNodeAct[k]) continue;
+			for (int j = 0; j < K; j++) { Dn[k*K + j] = 0; Dn[j*K + k] = 0; }
+			Dn[k*K + k] = 1;
+			Gn[k] = 0;
+		}
 		if (refactor) {
-			sp.Assemble(M, colScale.data());
 			double t1 = Now();
 			tAssemble += t1 - t0;
 			if (!sp.Refactor()) { message = "Newton: singular tile"; return false; }
@@ -488,28 +594,69 @@ bool Device::TileStep(std::vector<std::vector<double>>& rhs, const std::vector<s
 			t0 = Now();
 			tFactor += t0 - t1;
 		}
-		const std::vector<double>& rs = sp.RowScale();
-		const std::vector<double>& cs = sp.ColScale();
+#ifdef __APPLE__
+		else if (tp && tp->StaleCount() > 0) {
+			// tiles just made active, with old (or no) factors
+			double t1 = Now();
+			if (!tp->FactorStale(sp.Matrix())) { message = "Newton: singular tile"; return false; }
+			t0 = Now();
+			tFactor += t0 - t1;
+		}
+#endif
+		// The active unknowns
+		if (refactor || activeChanged || (long)tilePos.size() != M) {
+			tileAct.clear();
+			tilePos.assign(M, -1);
+			for (long u = 0; u < M; u++) {
+#ifdef __APPLE__
+				if (tp && tp->owner[u] >= 0 && !tp->IsActive(tp->owner[u])) continue;
+#endif
+				tilePos[u] = (long)tileAct.size();
+				tileAct.push_back(u);
+			}
+			tileXf.assign(M, 0.0); tileRf.assign(M, 0.0); tileZf.assign(M, 0.0);
+		}
+		const long na = (long)tileAct.size();
 		for (int k = 0; k < K; k++) {
 			Bs[k].clear(); Cs[k].clear();
+			if (!tileNodeAct[k]) continue;
 			for (long i = 0; i < M; i++) {
+				if (tilePos[i] < 0) continue;
 				if (rhs[1+k][i] != 0) Bs[k].push_back({i, rhs[1+k][i] * rs[i]});
 				if (Crow[k][i] != 0) Cs[k].push_back({i, Crow[k][i] * cs[i]});
 			}
 		}
-		if (refactor) {
+		if (refactor || activeChanged || !tileYValid) {
 			// Y = M^-1 B and S = D - C Y, kept with the tile factors
 			tileY.assign(K, {});
-			std::vector<double> bk(M), yk(M);
-			for (int k = 0; k < K; k++) {
-				std::fill(bk.begin(), bk.end(), 0.0);
-				for (auto& e : Bs[k]) bk[e.first] = e.second;
-				sp.Pre().Apply(bk.data(), yk.data());
-				tileY[k] = Sparsify(yk);
+			std::vector<double> yk(M, 0.0);
+			{
+				std::vector<std::vector<double>> bks(K), yks(K);
+				for (int k = 0; k < K; k++) {
+					bks[k].assign(M, 0.0); yks[k].assign(M, 0.0);
+					for (auto& e : Bs[k]) bks[k][e.first] = e.second;
+				}
+				auto collect = [&](int k, const std::vector<double>& y) {
+					for (long i = 0; i < na; i++) {
+						double v = y[tileAct[i]];
+						if (v != 0) tileY[k].push_back({tileAct[i], v});
+					}
+				};
+#ifdef __APPLE__
+				if (tp) {
+					std::vector<const double*> rp(K); std::vector<double*> zp(K);
+					for (int k = 0; k < K; k++) { rp[k] = bks[k].data(); zp[k] = yks[k].data(); }
+					tp->ApplyMulti(rp, zp);
+					for (int k = 0; k < K; k++) collect(k, yks[k]);
+				} else
+#endif
+				for (int k = 0; k < K; k++) {
+					sp.Pre().Apply(bks[k].data(), yks[k].data());
+					collect(k, yks[k]);
+				}
 			}
 			tileC = Cs;
-			tileS = D;
-			std::fill(yk.begin(), yk.end(), 0.0);
+			tileS = Dn;
 			for (int j = 0; j < K; j++) {
 				for (auto& e : tileY[j]) yk[e.first] = e.second;
 				for (int k = 0; k < K; k++) {
@@ -519,33 +666,43 @@ bool Device::TileStep(std::vector<std::vector<double>>& rhs, const std::vector<s
 				}
 				for (auto& e : tileY[j]) yk[e.first] = 0;
 			}
-			factorsValid = true;
-			tileExtraIters = 0;
+			tileYValid = true;
+			if (refactor) {
+				factorsValid = true;
+				tileExtraIters = 0;
+			}
 		}
-		Bordered op{M + K, M, K, &sp.Matrix(), &Bs, &Cs, &D};
+		std::vector<SparseVec> Bc(K);
+		for (int k = 0; k < K; k++) for (auto& e : Bs[k]) Bc[k].push_back({tilePos[e.first], e.second});
+		Bordered op{na + K, na, K, &sp.Matrix(), &tileAct, &Bc, &Cs, &Dn, &tileXf};
 		BorderedPre pre;
-		pre.M = M; pre.K = K; pre.tiles = &sp.Pre(); pre.Y = &tileY; pre.C = &tileC; pre.S = &tileS;
-		std::vector<double> b(M + K), x(M + K);
-		for (long i = 0; i < M; i++) b[i] = rhs[0][i] * rs[i];
-		for (int k = 0; k < K; k++) b[M + k] = -G[k];
+		pre.na = na; pre.K = K; pre.tiles = &sp.Pre(); pre.act = &tileAct; pre.pos = &tilePos;
+		pre.Y = &tileY; pre.C = &tileC; pre.S = &tileS; pre.rf = &tileRf; pre.zf = &tileZf;
+		std::vector<double> b(na + K), x(na + K);
+		for (long i = 0; i < na; i++) b[i] = rhs[0][tileAct[i]] * rs[tileAct[i]];
+		for (int k = 0; k < K; k++) b[na + k] = -Gn[k];
 		int it = Gmres(op, pre, b.data(), x.data(), params.linearTol);
 		sp.lastIterations = it;
 		if (it > 0) gmresTotal += it;
 		if (it < 0 || !pre.ok) {
 			if (refactor) { message = "Newton: GMRES did not converge"; tSolve += Now() - t0; return false; }
 			refactor = true;       // try again with fresh tile factors
+			tSolve += Now() - t0;
+			t0 = Now();
 			continue;
 		}
 		// Refactor (next time) once the iterations the stale factors have
 		// cost beyond a fresh set's add up to about what a refactorization
-		// costs (counted in iterations, so runs are repeatable).
+		// costs.
 		if (refactor) tileIters0 = it;
 		else if (it > tileIters0) {
 			tileExtraIters += it - tileIters0;
 			if (tileExtraIters > params.tileRefactorIters) factorsValid = false;
 		}
-		for (long i = 0; i < M; i++) rhs[0][i] = x[i] * cs[i];
-		for (int k = 0; k < K; k++) dv[k] = x[M + k];
+		std::fill(rhs[0].begin(), rhs[0].end(), 0.0);
+		for (long i = 0; i < na; i++) rhs[0][tileAct[i]] = x[i] * cs[tileAct[i]];
+		for (int k = 0; k < K; k++) dv[k] = x[na + k];
+		tileActive = na;
 		tSolve += Now() - t0;
 		return true;
 	}
@@ -591,7 +748,7 @@ int Device::Newton(double dt, int maxIter, double tol) {
 	// rhs[0] = residual (then the Newton step), rhs[1+k] = column B_k
 	std::vector<std::vector<double>> rhs(K + 1, std::vector<double>(M));
 	std::vector<std::vector<double>> Crow(K, std::vector<double>(M));
-	std::vector<double> G(K), D(K * K);
+	std::vector<double> G(K), D(K * K), Cap(K);   // Cap: each node's capacitance (Poisson part of D)
 	double lastStep = 0;
 	lastFactors = 0;
 
@@ -609,6 +766,7 @@ int Device::Newton(double dt, int maxIter, double tol) {
 			for (auto& v : rhs) std::fill(v.begin(), v.end(), 0.0);
 			for (auto& v : Crow) std::fill(v.begin(), v.end(), 0.0);
 			std::fill(D.begin(), D.end(), 0.0);
+			std::fill(Cap.begin(), Cap.end(), 0.0);
 		} else {
 			std::fill(rhs[0].begin(), rhs[0].end(), 0.0);
 		}
@@ -648,7 +806,16 @@ int Device::Newton(double dt, int maxIter, double tol) {
 			add(a+2, a+2, dUdp + tn);
 		}
 
-		// face terms
+		// face terms: the Bernoulli functions first, in parallel (the costly part)
+		faceBern.resize(4 * faces.size());
+		ParallelRange((long)faces.size(), [&](long lo, long hi) {
+			for (long f = lo; f < hi; f++) {
+				const Face& F = faces[f];
+				if (!F.act) continue;
+				double u = F.b >= 0 ? phi[F.b] - phi[F.a] : bphi[f] - phi[F.a];
+				BernAll(u, &faceBern[4*f]);
+			}
+		});
 		for (size_t f = 0; f < faces.size(); f++) {
 			const Face& F = faces[f];
 			int ca = F.a, cb = F.b; double t = F.T;
@@ -671,6 +838,7 @@ int Device::Newton(double dt, int maxIter, double tol) {
 						if (jac) {
 							Crow[k][a] -= t;
 							D[k*K + k] += t;
+							Cap[k] += t;
 						}
 					}
 				}
@@ -679,14 +847,15 @@ int Device::Newton(double dt, int maxIter, double tol) {
 			double nB, pB;
 			if (cb >= 0) { nB = n[cb]; pB = p[cb]; } else { nB = F.n0; pB = F.p0; }
 			double cn = mun * F.CC, cp = mup * F.CC;
-			double Bp = Bern(u), Bm = Bern(-u);
+			const double* fb = &faceBern[4*f];
+			double Bp = fb[0], Bm = fb[1];
 			double Fn = cn * (n[ca]*Bm - nB*Bp);
 			double Fp = cp * (p[ca]*Bp - pB*Bm);
 			R[a+1] += Fn; R[a+2] += Fp;
 			if (cb >= 0) { R[b+1] -= Fn; R[b+2] -= Fp; }
 			if (k >= 0) G[k] += (transient ? dt : 1) * (Fn - Fp);
 			if (!jac) continue;
-			double dBp = BernD(u), dBm = BernD(-u);
+			double dBp = fb[2], dBm = fb[3];
 			double Fn_nA = cn*Bm, Fn_nB = -cn*Bp, Fn_u = -cn * (n[ca]*dBm + nB*dBp);
 			double Fp_pA = cp*Bp, Fp_pB = -cp*Bm, Fp_u = cp * (p[ca]*dBp + pB*dBm);
 			add(a+1, a+1, Fn_nA);
@@ -726,7 +895,7 @@ int Device::Newton(double dt, int maxIter, double tol) {
 		tAssemble += t1 - t0;
 		std::vector<double> dv(K);
 		if (tiles) {
-			if (!TileStep(rhs, Crow, D, G, dv, refactor, transient)) { factorsValid = false; return 0; }
+			if (!TileStep(rhs, Crow, D, G, Cap, dv, refactor, it == 1, transient)) { factorsValid = false; return 0; }
 			factSingle = false; factKey = key; factFl = fl;
 			t0 = Now();
 		} else {
@@ -852,7 +1021,8 @@ int Device::Newton(double dt, int maxIter, double tol) {
 			double mdv = 0; for (double v : dv) mdv = std::max(mdv, std::fabs(v));
 			int cmax = 0; double big = 0, cnt = 0;
 			for (int c = 0; c < N; c++) { double a = std::fabs(d[3L*c]); if (a > big) { big = a; cmax = c; } if (a > 1) cnt++; }
-			std::fprintf(stderr, "newton %d: dphi %.3g rel %.3g alpha %.3g gmres %d%s  [dv %.3g; cell max %.3g at %d (%s), %g cells > 1]\n", it, maxPhi, maxRel, alpha, sp.lastIterations, tiles && refactor ? " (refactor)" : "",
+			std::fprintf(stderr, "newton %d: dphi %.3g rel %.3g alpha %.3g gmres %d%s%s  [dv %.3g; cell max %.3g at %d (%s), %g cells > 1]\n", it, maxPhi, maxRel, alpha, sp.lastIterations, tiles && refactor ? " (refactor)" : "",
+				tiles ? (" active " + std::to_string((int)std::lround(100.0 * tileActive / M)) + "%").c_str() : "",
 				mdv, big, cmax, si[cmax] ? "si" : metal[cmax] ? "metal" : "ox", cnt);
 		}
 		if (maxPhi < tol && maxRel < tol) return it;
