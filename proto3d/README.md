@@ -22,6 +22,10 @@ each a stack of the same z rows, so the mesh is fine only near feature edges.
   `design2d.ms`, crossed with columns and rows), and two meshers. `mesh`: a tensor grid,
   `design2d`'s rules applied to x, y and z. `meshColumns`: a column mesh (below). `extrude(design2d, rows)`; `designMOSFET(kind, L, W)`: a MOSFET whose
   wells, contacts and gate run W in y, with body silicon beyond the channel's side edges.
+- `designfile.ms`: design files (`../notes/design_file_format.md`): text, one
+  run-length-encoded line per row of cells. `parse`/`load`, `format`/`save`, and
+  `toDesign3`/`fromDesign3` to convert to and from `Design3`. `tests_designfile.ms`
+  tests it (under a second).
 - `tests3d.ms`: the tests below. `tests_columns.ms`: column meshes (below).
 - `dumpjac.ms`: writes Newton Jacobians from 3D devices for the solver benchmark in
   `bench/` (see `bench/README.md`).

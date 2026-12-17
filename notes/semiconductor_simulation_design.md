@@ -11,7 +11,7 @@ The engine accepts a layered material grid and electrical boundary conditions an
 
 ### 2. Material representation
 
-The eight initial material presets are sufficient for the first release. Internally, use five material families and represent silicon doping as a signed concentration rather than a distinct physics implementation for every preset.
+The nine initial material presets are sufficient for the first release. Internally, use five material families and represent silicon doping as a signed concentration rather than a distinct physics implementation for every preset.
 
 | Preset | Engine representation |
 |---|---|
@@ -21,7 +21,8 @@ The eight initial material presets are sufficient for the first release. Interna
 | N-type silicon | Silicon, moderate donor doping |
 | P+ silicon | Silicon, high acceptor doping |
 | N+ silicon | Silicon, high donor doping |
-| Doped polysilicon | Finite-conductivity material; simplified ohmic behavior |
+| N+ polysilicon | Finite-conductivity material; simplified ohmic behavior; work function of heavily donor-doped silicon (NMOS gates) |
+| P+ polysilicon | As N+ polysilicon, with the work function of heavily acceptor-doped silicon (PMOS gates) |
 | Metal | Ideal equipotential conductor initially |
 
 Silicon has relative permittivity ≈ 11.7 in real devices. All quoted material constants are starting references, not required game constants. Intrinsic silicon is naturally representable with zero doping; a separate preset is optional. Polysilicon is useful for resistors as well as gates. Its grain structure need not be resolved.
