@@ -1,0 +1,80 @@
+semisim-design 1
+title D flip-flop (master-slave), positive edge
+size 256 256 32
+unit 1
+terminal gnd 0 0 9
+terminal vdd 11 155 2
+terminal gnd 11 97 2
+terminal d 53 105 2
+terminal clk 27 105 2
+terminal q 203 105 2
+terminal qb 185 105 2
+
+layer 0 name m2 thickness 1 fill o
+  112-113: 26o 138m 4o 46m 42o
+  116-117: 34o 146m 4o 54m 18o
+  120-121: 43o 137m 22o 28m 26o
+  124-125: 68o 46m 142o
+  128-129: 76o 88m 92o
+  132-133: 84o 54m 118o
+  136-137: 102o 54m 100o
+
+layer 1 name ild2 thickness 2 fill o
+  112-113: 26o 4m 13o 4m 29o 4m 80o 4m 4o 4m 38o 4m 42o
+  116-117: 34o 4m 22o 4m 29o 4m 79o 4m 4o 4m 46o 4m 18o
+  120-121: 43o 4m 13o 4m 112o 4m 22o 4m 20o 4m 26o
+  124-125: 68o 4m 38o 4m 142o
+  128-129: 76o 4m 13o 4m 63o 4m 92o
+  132-133: 84o 4m 46o 4m 118o
+  136-137: 102o 4m 20o 4m 22o 4m 100o
+
+layer 2 name m1 thickness 1 fill o
+  96-98: 10o 236m 10o
+  99-103: 18o 4m 96o 4m 96o 4m 34o
+  104-107: 18o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 18o
+  108-111: 26o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 12o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 12o 4m 4o 4m 18o
+  112-113: 26o 4m 4o 4m 5o 4m 5o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 12o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 12o 4m 4o 4m 18o
+  114-115: 26o 4m 4o 4m 5o 4m 5o 4m 4o 4m 4o 4m 12o 4m 14o 4m 4o 4m 12o 4m 4o 4m 14o 4m 12o 4m 4o 4m 4o 4m 14o 4m 4o 4m 12o 4m 4o 4m 18o
+  116-117: 26o 4m 4o 4m 5o 4m 5o 4m 4o 4m 4o 4m 12o 4m 5o 4m 5o 4m 4o 4m 12o 4m 4o 4m 14o 4m 12o 4m 4o 4m 4o 4m 14o 4m 4o 4m 12o 4m 4o 4m 18o
+  118-119: 26o 4m 4o 4m 5o 4m 5o 4m 12o 4m 12o 4m 5o 4m 5o 4m 4o 4m 12o 4m 4o 4m 14o 4m 12o 4m 12o 4m 14o 4m 4o 4m 12o 4m 4o 4m 18o
+  120-121: 26o 4m 4o 4m 5o 4m 5o 4m 4o 4m 4o 4m 12o 4m 5o 4m 5o 4m 4o 4m 12o 4m 4o 4m 14o 4m 12o 4m 4o 4m 4o 4m 14o 4m 4o 4m 12o 4m 4o 4m 18o
+  122-127: 26o 4m 4o 4m 14o 4m 4o 4m 4o 4m 12o 4m 5o 4m 5o 4m 4o 4m 12o 4m 4o 4m 14o 4m 12o 4m 4o 4m 4o 4m 14o 4m 4o 4m 12o 4m 4o 4m 18o
+  128-129: 26o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 5o 4m 5o 4m 4o 4m 12o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 12o 4m 4o 4m 18o
+  130-143: 26o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 12o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 12o 4m 4o 4m 18o
+  144-147: 18o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 18o
+  148-153: 18o 4m 96o 4m 96o 4m 34o
+  154-157: 10o 236m 10o
+
+layer 3 name ild1 thickness 3 fill o
+  104-107: 18o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 18o
+  144-147: 18o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 14o 4m 4o 4m 4o 4m 4o 4m 4o 4m 18o
+  155-156: 11o 234m 11o
+
+layer 4 name poly thickness 1 fill o
+  102-103: 23o 10g 24o 10g 6o 10g 24o 10g 6o 10g 24o 10g 6o 10g 24o 10g 6o 10g 23o
+  104-107: 18o 4m o 10g o 4m 14o 4m o 10g o 4m o 10g o 4m 14o 4m o 10g o 4m o 10g o 4m 14o 4m o 10g o 4m o 10g o 4m 14o 4m o 10g o 4m o 10g o 4m 18o
+  108-109: 23o 10g 24o 10g 6o 10g 24o 10g 6o 10g 24o 10g 6o 10g 24o 10g 6o 10g 23o
+  142-143: 23o 10G 24o 10G 6o 10G 24o 10G 6o 10G 24o 10G 6o 10G 24o 10G 6o 10G 23o
+  144-147: 18o 4m o 10G o 4m 14o 4m o 10G o 4m o 10G o 4m 14o 4m o 10G o 4m o 10G o 4m 14o 4m o 10G o 4m o 10G o 4m 14o 4m o 10G o 4m o 10G o 4m 18o
+  148-149: 23o 10G 24o 10G 6o 10G 24o 10G 6o 10G 24o 10G 6o 10G 24o 10G 6o 10G 23o
+  155-156: 11o 234m 11o
+
+layer 5 name gox thickness 0.5 fill o
+  104-107: 18o 4m 12o 4m 14o 4m 12o 4m 12o 4m 14o 4m 12o 4m 12o 4m 14o 4m 12o 4m 12o 4m 14o 4m 12o 4m 12o 4m 18o
+  144-147: 18o 4m 12o 4m 14o 4m 12o 4m 12o 4m 14o 4m 12o 4m 12o 4m 14o 4m 12o 4m 12o 4m 14o 4m 12o 4m 12o 4m 18o
+  155-156: 11o 234m 11o
+
+layer 6 name si1 thickness 4 fill p
+  102-109: 16p 8N 8p 8N 10p 8N 8p 8N 8p 8N 10p 8N 8p 8N 8p 8N 10p 8N 8p 8N 8p 8N 10p 8N 8p 8N 8p 8N 16p
+  132-141: 10p 236n 10p
+  142-149: 10p 6n 8P 8n 8P 10n 8P 8n 8P 8n 8P 10n 8P 8n 8P 8n 8P 10n 8P 8n 8P 8n 8P 10n 8P 8n 8P 8n 8P 6n 10p
+  150-153: 10p 236n 10p
+  154-157: 10p 236N 10p
+  158-159: 10p 236n 10p
+
+layer 7 name si2 thickness 10 fill p
+  132-159: 10p 236n 10p
+
+layer 8 name si3 thickness 10 fill p
+
+layer 9 name base thickness 1 fill m

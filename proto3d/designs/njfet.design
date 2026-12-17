@@ -1,0 +1,32 @@
+semisim-design 1
+title N-channel JFET (lateral, gates on both sides)
+size 256 256 32
+unit 1
+terminal gate 0 0 9
+terminal source 115 125 4
+terminal drain 139 125 4
+terminal gate 127 120 4
+terminal gate 127 130 4
+
+layer 4 name poly thickness 1 fill o
+  120-121: 124o 8m 124o
+  122-129: 114o 4m 20o 4m 114o
+  130-131: 124o 8m 124o
+
+layer 5 name gox thickness 0.5 fill o
+  120-121: 124o 8m 124o
+  122-129: 114o 4m 20o 4m 114o
+  130-131: 124o 8m 124o
+
+layer 6 name si1 thickness 4 fill p
+  119: 122p 12P 122p
+  120-123: 112p 8N 2p 12P 2p 8N 112p
+  124-127: 112p 32N 112p
+  128-131: 112p 8N 2p 12P 2p 8N 112p
+  132: 122p 12P 122p
+
+layer 7 name si2 thickness 10 fill p
+
+layer 8 name si3 thickness 10 fill p
+
+layer 9 name base thickness 1 fill m

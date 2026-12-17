@@ -1,0 +1,19 @@
+semisim-design 1
+title MOS capacitor, 24 x 24 on gate oxide
+size 256 256 32
+unit 1
+terminal body 0 0 9
+terminal gate 127 127 4
+
+layer 4 name poly thickness 1 fill o
+  116-139: 116o 24g 116o
+
+layer 5 name gox thickness 0.5 fill o
+
+layer 6 name si1 thickness 4 fill p
+
+layer 7 name si2 thickness 10 fill p
+
+layer 8 name si3 thickness 10 fill p
+
+layer 9 name base thickness 1 fill m

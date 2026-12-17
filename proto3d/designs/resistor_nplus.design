@@ -1,0 +1,24 @@
+semisim-design 1
+title N+ diffusion resistor, 40 x 4
+size 256 256 32
+unit 1
+terminal body 0 0 9
+terminal a 103 127 4
+terminal b 151 127 4
+
+layer 4 name poly thickness 1 fill o
+  126-129: 102o 4m 44o 4m 102o
+
+layer 5 name gox thickness 0.5 fill o
+  126-129: 102o 4m 44o 4m 102o
+
+layer 6 name si1 thickness 4 fill p
+  124-125: 100p 8N 40p 8N 100p
+  126-129: 100p 56N 100p
+  130-131: 100p 8N 40p 8N 100p
+
+layer 7 name si2 thickness 10 fill p
+
+layer 8 name si3 thickness 10 fill p
+
+layer 9 name base thickness 1 fill m

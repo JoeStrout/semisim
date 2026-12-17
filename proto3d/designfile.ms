@@ -98,6 +98,85 @@ DesignFile.addTerminal = function(name, x, y, z)
 	self.terminals.push {"name": name, "x": x, "y": y, "z": z}
 end function
 
+// The smallest box [x0, x1) x [y0, y1) holding every cell unlike its layer's
+// fill, and every terminal, as [x0, x1, y0, y1]; null if there is none.
+DesignFile.bounds = function
+	x0 = self.sizeX; x1 = 0; y0 = self.sizeY; y1 = 0
+	for z in self.usedSlots
+		ly = self.layers[z]
+		fillRow = ly.fill * self.sizeX
+		for y in range(0, self.sizeY - 1, 1)
+			row = ly.rows[y]
+			if row == fillRow then continue
+			if y < y0 then y0 = y
+			if y + 1 > y1 then y1 = y + 1
+			a = 0
+			while row[a] == ly.fill
+				a += 1
+			end while
+			b = self.sizeX
+			while row[b - 1] == ly.fill
+				b -= 1
+			end while
+			if a < x0 then x0 = a
+			if b > x1 then x1 = b
+		end for
+	end for
+	for t in self.terminals
+		if self.layers[t.z].fill == self.layers[t.z].rows[t.y][t.x] and t.x >= x0 and t.x < x1 and t.y >= y0 and t.y < y1 then continue
+		if self.layers[t.z].rows[t.y] == self.layers[t.z].fill * self.sizeX then
+			// a terminal on a uniform layer (such as the base) needs no room
+			continue
+		end if
+		if t.x < x0 then x0 = t.x
+		if t.x + 1 > x1 then x1 = t.x + 1
+		if t.y < y0 then y0 = t.y
+		if t.y + 1 > y1 then y1 = t.y + 1
+	end for
+	if x1 <= x0 then return null
+	return [x0, x1, y0, y1]
+end function
+
+// A copy of the box [x0, x1) x [y0, y1) (every slot), with the terminals in
+// it moved with it; a terminal outside it moves to the nearest cell inside
+// (so one on a uniform layer, such as the base, stays on it).
+DesignFile.cropTo = function(x0, x1, y0, y1)
+	df = make(x1 - x0, y1 - y0, self.sizeZ, self.unit)
+	df.title = self.title
+	for z in self.usedSlots
+		src = self.layers[z]
+		ly = df.addLayer(z, src.thickness, src.fill, src.name)
+		for y in range(y0, y1 - 1, 1)
+			ly.rows[y - y0] = src.rows[y][x0:x1]
+		end for
+	end for
+	for t in self.terminals
+		x = t.x; y = t.y
+		if x < x0 then x = x0
+		if x >= x1 then x = x1 - 1
+		if y < y0 then y = y0
+		if y >= y1 then y = y1 - 1
+		if self.layers[t.z].rows[y][x] != self.layers[t.z].rows[t.y][t.x] then
+			print "cropTo: terminal " + t.name + " is outside the box"
+			return null
+		end if
+		df.addTerminal t.name, x - x0, y - y0, t.z
+	end for
+	return df
+end function
+
+// A copy trimmed to bounds, plus margin cells on each side (within the volume).
+DesignFile.crop = function(margin=4)
+	b = self.bounds
+	if b == null then return self
+	x0 = b[0] - margin; x1 = b[1] + margin; y0 = b[2] - margin; y1 = b[3] + margin
+	if x0 < 0 then x0 = 0
+	if y0 < 0 then y0 = 0
+	if x1 > self.sizeX then x1 = self.sizeX
+	if y1 > self.sizeY then y1 = self.sizeY
+	return self.cropTo(x0, x1, y0, y1)
+end function
+
 //----------------------------------------------------------------------
 // Writing
 

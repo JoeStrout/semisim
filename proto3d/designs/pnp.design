@@ -1,0 +1,26 @@
+semisim-design 1
+title PNP bipolar transistor (vertical)
+size 256 256 32
+unit 1
+terminal collector 0 0 9
+terminal emitter 123 127 4
+terminal base 135 127 4
+
+layer 4 name poly thickness 1 fill o
+  123: 135o 2m 119o
+  124-131: 120o 8m 7o 2m 119o
+  132: 135o 2m 119o
+
+layer 5 name gox thickness 0.5 fill o
+  123: 135o 2m 119o
+  124-131: 120o 8m 7o 2m 119o
+  132: 135o 2m 119o
+
+layer 6 name si1 thickness 4 fill n
+  122-133: 118n 12P 4n 4N 118n
+
+layer 7 name si2 thickness 10 fill n
+
+layer 8 name si3 thickness 10 fill p
+
+layer 9 name base thickness 1 fill m

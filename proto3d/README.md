@@ -26,6 +26,10 @@ each a stack of the same z rows, so the mesh is fine only near feature edges.
   run-length-encoded line per row of cells. `parse`/`load`, `format`/`save`, and
   `toDesign3`/`fromDesign3` to convert to and from `Design3`. `tests_designfile.ms`
   tests it (under a second).
+- `designs/`: example design files for devices, gates, latches and a flip-flop (see
+  `designs/README.md`), written by `make_designs.ms` from the layouts in `layout.ms`
+  (the standard layer stack, and a CMOS cell-row router). `show_design.ms` prints a
+  design's layers; `tests_designs.ms` simulates each design and checks its behavior.
 - `tests3d.ms`: the tests below. `tests_columns.ms`: column meshes (below).
 - `dumpjac.ms`: writes Newton Jacobians from 3D devices for the solver benchmark in
   `bench/` (see `bench/README.md`).

@@ -1,0 +1,29 @@
+semisim-design 1
+title Metal-insulator-metal capacitor, 32 x 32
+size 256 256 32
+unit 1
+terminal body 0 0 9
+terminal top 127 127 0
+terminal bottom 127 127 2
+
+layer 0 name m2 thickness 1 fill o
+  112-143: 112o 32m 112o
+
+layer 1 name ild2 thickness 2 fill o
+
+layer 2 name m1 thickness 1 fill o
+  112-143: 112o 32m 112o
+
+layer 3 name ild1 thickness 3 fill o
+
+layer 4 name poly thickness 1 fill o
+
+layer 5 name gox thickness 0.5 fill o
+
+layer 6 name si1 thickness 4 fill p
+
+layer 7 name si2 thickness 10 fill p
+
+layer 8 name si3 thickness 10 fill p
+
+layer 9 name base thickness 1 fill m

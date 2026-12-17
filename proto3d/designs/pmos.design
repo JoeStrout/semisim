@@ -1,0 +1,33 @@
+semisim-design 1
+title PMOS transistor in an N-well, L = 8, W = 8
+size 256 256 32
+unit 1
+terminal sub 0 0 9
+terminal body 127 137 4
+terminal source 119 127 4
+terminal gate 127 127 4
+terminal drain 135 127 4
+
+layer 4 name poly thickness 1 fill o
+  124-125: 123o 10G 123o
+  126-129: 118o 4m o 10G o 4m 118o
+  130-131: 123o 10G 123o
+  137-138: 117o 22m 117o
+
+layer 5 name gox thickness 0.5 fill o
+  126-129: 118o 4m 12o 4m 118o
+  137-138: 117o 22m 117o
+
+layer 6 name si1 thickness 4 fill p
+  114-123: 106p 44n 106p
+  124-131: 106p 10n 8P 8n 8P 10n 106p
+  132-135: 106p 44n 106p
+  136-139: 106p 10n 24N 10n 106p
+  140-143: 106p 44n 106p
+
+layer 7 name si2 thickness 10 fill p
+  114-143: 106p 44n 106p
+
+layer 8 name si3 thickness 10 fill p
+
+layer 9 name base thickness 1 fill m

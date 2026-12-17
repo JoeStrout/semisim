@@ -1,0 +1,29 @@
+semisim-design 1
+title Diode: P+ in an N-well
+size 256 256 32
+unit 1
+terminal sub 0 0 9
+terminal anode 127 123 4
+terminal cathode 127 137 4
+
+layer 4 name poly thickness 1 fill o
+  118-129: 122o 12m 122o
+  137-138: 121o 14m 121o
+
+layer 5 name gox thickness 0.5 fill o
+  118-129: 122o 12m 122o
+  137-138: 121o 14m 121o
+
+layer 6 name si1 thickness 4 fill p
+  106-115: 110p 36n 110p
+  116-131: 110p 10n 16P 10n 110p
+  132-135: 110p 36n 110p
+  136-139: 110p 10n 16N 10n 110p
+  140-149: 110p 36n 110p
+
+layer 7 name si2 thickness 10 fill p
+  106-149: 110p 36n 110p
+
+layer 8 name si3 thickness 10 fill p
+
+layer 9 name base thickness 1 fill m

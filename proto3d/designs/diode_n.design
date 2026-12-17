@@ -1,0 +1,21 @@
+semisim-design 1
+title Diode: N+ in the P substrate
+size 256 256 32
+unit 1
+terminal anode 0 0 9
+terminal cathode 127 127 4
+
+layer 4 name poly thickness 1 fill o
+  122-133: 122o 12m 122o
+
+layer 5 name gox thickness 0.5 fill o
+  122-133: 122o 12m 122o
+
+layer 6 name si1 thickness 4 fill p
+  120-135: 120p 16N 120p
+
+layer 7 name si2 thickness 10 fill p
+
+layer 8 name si3 thickness 10 fill p
+
+layer 9 name base thickness 1 fill m
