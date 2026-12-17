@@ -712,6 +712,32 @@ bool Device::TileStep(std::vector<std::vector<double>>& rhs, const std::vector<s
 //----------------------------------------------------------------------
 // Fully coupled Newton on (phi, n, p) and the floating-node voltages.
 
+// For the parallel face loop: each face's first add (after the cell terms),
+// each cell's faces (2f, or 2f+1 on the face's b side, in face order), and
+// the faces against metal nodes.
+void Device::BuildFaceMaps() {
+	if (faceAdd0.size() == faces.size() + 1) return;
+	faceAdd0.assign(faces.size() + 1, 0);
+	cellFaceStart.assign(N + 1, 0);
+	boundFaces.clear();
+	for (size_t f = 0; f < faces.size(); f++) {
+		const Face& F = faces[f];
+		bool in = F.b >= 0;
+		faceAdd0[f+1] = faceAdd0[f] + (in ? 4 : 1) + (F.act ? (in ? 16 : 4) : 0);
+		cellFaceStart[F.a + 1]++;
+		if (in) cellFaceStart[F.b + 1]++;
+		else if (F.node >= 0) boundFaces.push_back((int)f);
+	}
+	for (int c = 0; c < N; c++) cellFaceStart[c+1] += cellFaceStart[c];
+	cellFaceList.resize(cellFaceStart[N]);
+	std::vector<long> next(cellFaceStart.begin(), cellFaceStart.end() - 1);
+	for (size_t f = 0; f < faces.size(); f++) {
+		const Face& F = faces[f];
+		cellFaceList[next[F.a]++] = 2L*f;
+		if (F.b >= 0) cellFaceList[next[F.b]++] = 2L*f + 1;
+	}
+}
+
 int Device::Newton(double dt, int maxIter, double tol) {
 	if (tol <= 0) tol = params.tol;
 	const bool transient = dt > 0;
@@ -816,7 +842,119 @@ int Device::Newton(double dt, int maxIter, double tol) {
 				BernAll(u, &faceBern[4*f]);
 			}
 		});
-		for (size_t f = 0; f < faces.size(); f++) {
+		// In parallel where the adds stream (sparse): each face's adds go to
+		// their own places and its residual terms to faceR, gathered per cell
+		// in face order (bitwise as the serial loop below); then the faces of
+		// floating nodes, in order.
+		bool facesDone = false;
+		size_t base0;
+		if (sparse && jac && !dumping && (BuildFaceMaps(), sp.Reserve(faceAdd0.back(), base0))) {
+			std::atomic<bool> bad(false);
+			faceR.resize(3 * faces.size());
+			ParallelRange((long)faces.size(), [&](long lo, long hi) {
+				bool ok = true;
+				for (long f = lo; f < hi; f++) {
+					const Face& F = faces[f];
+					int ca = F.a, cb = F.b; double t = F.T;
+					long a = 3L*ca, b = 3L*cb;
+					size_t q = base0 + faceAdd0[f];
+					auto put = [&](long i, long j, double v) { ok &= sp.Put(q++, i, j, v); };
+					double u;
+					if (cb >= 0) {
+						u = phi[cb] - phi[ca];
+						put(a, a, -t); put(a, b, t); put(b, b, -t); put(b, a, t);
+					} else {
+						u = bphi[f] - phi[ca];
+						put(a, a, -t);
+					}
+					double* fr = &faceR[3*f];
+					fr[0] = t*u;
+					if (!F.act) continue;
+					double nB, pB;
+					if (cb >= 0) { nB = n[cb]; pB = p[cb]; } else { nB = F.n0; pB = F.p0; }
+					double cn = mun * F.CC, cp = mup * F.CC;
+					const double* fb = &faceBern[4*f];
+					double Bp = fb[0], Bm = fb[1];
+					fr[1] = cn * (n[ca]*Bm - nB*Bp);
+					fr[2] = cp * (p[ca]*Bp - pB*Bm);
+					double dBp = fb[2], dBm = fb[3];
+					double Fn_nA = cn*Bm, Fn_nB = -cn*Bp, Fn_u = -cn * (n[ca]*dBm + nB*dBp);
+					double Fp_pA = cp*Bp, Fp_pB = -cp*Bm, Fp_u = cp * (p[ca]*dBp + pB*dBm);
+					put(a+1, a+1, Fn_nA);
+					put(a+1, a, -Fn_u);
+					put(a+2, a+2, Fp_pA);
+					put(a+2, a, -Fp_u);
+					if (cb < 0) continue;
+					put(a+1, b+1, Fn_nB);
+					put(a+1, b, Fn_u);
+					put(a+2, b+2, Fp_pB);
+					put(a+2, b, Fp_u);
+					put(b+1, b+1, -Fn_nB);
+					put(b+1, b, -Fn_u);
+					put(b+1, a+1, -Fn_nA);
+					put(b+1, a, Fn_u);
+					put(b+2, b+2, -Fp_pB);
+					put(b+2, b, -Fp_u);
+					put(b+2, a+2, -Fp_pA);
+					put(b+2, a, Fp_u);
+				}
+				if (!ok) bad = true;
+			});
+			if (bad) {
+				sp.Rewind(base0);       // a different pattern: the serial loop below
+			} else {
+				ParallelRange((long)N, [&](long lo, long hi) {
+					for (long c = lo; c < hi; c++) {
+						long a = 3L*c;
+						for (long e = cellFaceStart[c]; e < cellFaceStart[c+1]; e++) {
+							long f = cellFaceList[e] >> 1;
+							const double* fr = &faceR[3*f];
+							if (cellFaceList[e] & 1) {      // the face's b side
+								R[a] += -fr[0];
+								if (faces[f].act) { R[a+1] += -fr[1]; R[a+2] += -fr[2]; }
+							} else {
+								R[a] += fr[0];
+								if (faces[f].act) { R[a+1] += fr[1]; R[a+2] += fr[2]; }
+							}
+						}
+					}
+				});
+				for (int f : boundFaces) {
+					const Face& F = faces[f];
+					int k = kOf[F.node];
+					if (k < 0) continue;
+					int ca = F.a; double t = F.T;
+					long a = 3L*ca;
+					double u = bphi[f] - phi[ca];
+					rhs[1+k][a] += t;
+					if (transient || !nodes[fl[k]].ohmic) {
+						G[k] += t*u;
+						Crow[k][a] -= t;
+						D[k*K + k] += t;
+						Cap[k] += t;
+					}
+					if (!F.act) continue;
+					double nB = F.n0, pB = F.p0;
+					double cn = mun * F.CC, cp = mup * F.CC;
+					const double* fb = &faceBern[4*f];
+					double Bp = fb[0], Bm = fb[1], dBp = fb[2], dBm = fb[3];
+					double Fn = cn * (n[ca]*Bm - nB*Bp);
+					double Fp = cp * (p[ca]*Bp - pB*Bm);
+					G[k] += (transient ? dt : 1) * (Fn - Fp);
+					double Fn_nA = cn*Bm, Fn_u = -cn * (n[ca]*dBm + nB*dBp);
+					double Fp_pA = cp*Bp, Fp_u = cp * (p[ca]*dBp + pB*dBm);
+					rhs[1+k][a+1] += Fn_u;
+					rhs[1+k][a+2] += Fp_u;
+					double w = transient ? dt : 1;
+					Crow[k][a+1] += w * Fn_nA;
+					Crow[k][a+2] -= w * Fp_pA;
+					Crow[k][a] -= w * (Fn_u - Fp_u);
+					D[k*K + k] += w * (Fn_u - Fp_u);
+				}
+				facesDone = true;
+			}
+		}
+		for (size_t f = 0; f < faces.size() && !facesDone; f++) {
 			const Face& F = faces[f];
 			int ca = F.a, cb = F.b; double t = F.T;
 			long a = 3L*ca, b = 3L*cb;

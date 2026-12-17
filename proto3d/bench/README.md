@@ -256,7 +256,19 @@ assembling only the active tiles could save at most about 0.15 s per step.
   matrix.  The keepScale reassembly per iteration 12 to 6 ms; the
   Bernoulli functions 1 ms.  What remains (about 35 ms per Newton
   iteration on 4x2) is the serial face loop's scattered adds, about 20 per
-  face; parallelizing it needs a face coloring or a gather pass.
+  face.
+- The face loop in parallel (sparse solvers): every add has its own slot
+  (each face's first add is known from its kind), so faces run side by
+  side; each face's residual terms are kept per face and gathered per cell
+  in face order; Assemble sums each matrix entry's adds in order, in
+  parallel (as is the row scaling); the faces of floating nodes (rhs, C,
+  D, G) follow serially.  The result is bitwise the serial loop's with
+  floating-point contraction off (checked on 1x1's Newton trace); with it
+  on, the serial loop's fused `R += t*u` rounds differently in the last
+  bit.  Assembly per step on 4x2 --one 0.20 s to 0.075 s (0.25 s to
+  0.08 s held); Assemble, with the gather, stays about 5 ms.  The banded
+  solvers, Jacobian dumps and any change in the add sequence use the
+  serial loop.
 
 Together, 4x2 --one: 1.42-1.65 s per step to 1.29 s (ramp), 1.68-1.9 s to
 1.50 s (held), on a machine with other load (load average 14-22), so

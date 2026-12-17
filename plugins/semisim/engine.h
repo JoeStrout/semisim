@@ -271,6 +271,12 @@ private:
 	// among them (-1: idle), and scratch vectors
 	std::vector<long> tileAct, tilePos;
 	std::vector<double> faceBern;          // Newton: each face's Bern(u), Bern(-u) and derivatives
+	// The parallel face loop (see BuildFaceMaps), and each face's residual terms
+	std::vector<size_t> faceAdd0;
+	std::vector<long> cellFaceStart, cellFaceList;
+	std::vector<int> boundFaces;
+	std::vector<double> faceR;
+	void BuildFaceMaps();
 	std::vector<double> tileXf, tileRf, tileZf;
 	bool tileYValid = false;
 	std::vector<uint8_t> tileNodeAct;      // floating nodes being solved (the rest idle)

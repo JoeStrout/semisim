@@ -691,14 +691,13 @@ public:
 #endif
 	}
 
-	// Once a pattern is built, the adds stream straight into its values (raw)
-	// as long as they come in the same order as the adds it was built from;
-	// a different add falls back to triplets.
+	// Once a pattern is built, the adds stream into a value per add (vals),
+	// as long as they come in the same order as the adds it was built from (a
+	// different add falls back to triplets); Assemble sums each entry's adds.
 	void Clear() {
-		streaming = !keys.empty() && raw.size() == A.v.size() && !raw.empty();
+		streaming = !keys.empty() && vals.size() == keys.size();
 		if (streaming) {
 			cursor = 0;
-			std::fill(raw.begin(), raw.end(), 0.0);
 			if (tri.capacity()) std::vector<Triplet>().swap(tri);
 		} else {
 			tri.clear();
@@ -707,13 +706,28 @@ public:
 	inline void Add(long i, long j, double v) {
 		if (streaming) {
 			if (cursor < keys.size() && keys[cursor].first == i && keys[cursor].second == j) {
-				raw[slot[cursor++]] += v;
+				vals[cursor++] = v;
 				return;
 			}
 			Unstream();
 		}
 		tri.push_back({(int)i, (int)j, v});
 	}
+	// Adds in parallel: Reserve(m) claims the next m adds (false, claiming
+	// nothing, if not streaming or there are not that many left) and returns
+	// the first one's index; Put(t, i, j, v) then sets add t, and returns
+	// false if (i, j) is not that add's entry.  After a false Put, Rewind(t0)
+	// to where Reserve started and add one at a time.
+	bool Reserve(size_t m, size_t& t0) {
+		if (!streaming || cursor + m > keys.size()) return false;
+		t0 = cursor; cursor += m;
+		return true;
+	}
+	inline bool Put(size_t t, long i, long j, double v) {
+		vals[t] = v;
+		return keys[t].first == i && keys[t].second == j;
+	}
+	void Rewind(size_t t0) { cursor = t0; }
 
 	// Factor the assembled matrix of order n.  colScale (length n, or null)
 	// scales the unknowns.  Returns false if the factorization failed.
@@ -738,19 +752,28 @@ public:
 		}
 		// values, scaled
 		if (streaming) {
-			std::copy(raw.begin(), raw.end(), A.v.begin());
+			// each entry's adds, summed in order (as one at a time would)
+			ParallelRange((long)A.v.size(), [&](long lo, long hi) {
+				for (long q = lo; q < hi; q++) {
+					double sum = 0;
+					for (size_t r = invStart[q]; r < invStart[q+1]; r++) sum += vals[invAdd[r]];
+					A.v[q] = sum;
+				}
+			});
 		} else {
 			std::fill(A.v.begin(), A.v.end(), 0.0);
 			for (size_t t = 0; t < tri.size(); t++) A.v[slot[t]] += tri[t].v;
 		}
 		if (keepScale) {
-			for (long i = 0; i < n; i++) for (long k = A.rp[i]; k < A.rp[i+1]; k++) A.v[k] *= rs[i] * cs[A.ci[k]];
+			ParallelRange(n, [&](long lo, long hi) {
+				for (long i = lo; i < hi; i++) for (long k = A.rp[i]; k < A.rp[i+1]; k++) A.v[k] *= rs[i] * cs[A.ci[k]];
+			});
 			return true;
 		}
 		cs.assign(n, 1.0);
 		if (colScale) for (long j = 0; j < n; j++) cs[j] = colScale[j] > 0 ? colScale[j] : 1.0;
 		rs.assign(n, 1.0);
-		for (long i = 0; i < n; i++) {
+		ParallelRange(n, [&](long lo, long hi) { for (long i = lo; i < hi; i++) {
 			double big = 0;
 			for (long k = A.rp[i]; k < A.rp[i+1]; k++) {
 				A.v[k] *= cs[A.ci[k]];
@@ -758,7 +781,7 @@ public:
 			}
 			if (big > 0) rs[i] = 1 / big;
 			for (long k = A.rp[i]; k < A.rp[i+1]; k++) A.v[k] *= rs[i];
-		}
+		} });
 		return true;
 	}
 
@@ -830,20 +853,16 @@ private:
 	std::vector<Triplet> tri;
 	std::vector<std::pair<int, int>> keys;     // the (i, j) sequence the pattern was built from
 	std::vector<long> slot;                    // each Add's entry in A
-	std::vector<double> raw;                   // streamed values, unscaled (see Clear)
+	std::vector<double> vals;                  // streamed values, one per add (see Clear)
+	std::vector<size_t> invStart;              // each entry's adds: invAdd[invStart[q] .. invStart[q+1]), in order
+	std::vector<uint32_t> invAdd;
 	bool streaming = false;
 	size_t cursor = 0;                         // streaming: the next add
-	// Leave streaming: the adds so far become triplets (each entry's sum on
-	// its first add, zeros on the rest).
+	// Leave streaming: the adds so far become triplets.
 	void Unstream() {
-		std::vector<uint8_t> seen(raw.size(), 0);
 		tri.clear();
 		tri.reserve(keys.size());
-		for (size_t t = 0; t < cursor; t++) {
-			long q = slot[t];
-			tri.push_back({keys[t].first, keys[t].second, seen[q] ? 0.0 : raw[q]});
-			seen[q] = 1;
-		}
+		for (size_t t = 0; t < cursor; t++) tri.push_back({keys[t].first, keys[t].second, vals[t]});
 		streaming = false;
 	}
 	Csr A;                                     // scaled values
@@ -888,7 +907,15 @@ private:
 		}
 		for (long i = 0; i < n; i++) A.rp[i+1] += A.rp[i];
 		A.v.assign(A.ci.size(), 0.0);
-		raw.assign(A.ci.size(), 0.0);
+		vals.assign(keys.size(), 0.0);
+		invStart.assign(A.ci.size() + 1, 0);
+		for (size_t t = 0; t < keys.size(); t++) invStart[slot[t] + 1]++;
+		for (size_t q = 0; q < A.ci.size(); q++) invStart[q+1] += invStart[q];
+		invAdd.resize(keys.size());
+		{
+			std::vector<size_t> next(invStart.begin(), invStart.end() - 1);
+			for (size_t t = 0; t < keys.size(); t++) invAdd[next[slot[t]]++] = (uint32_t)t;
+		}
 		patKind = kind;
 		symbolicDone = false;
 #ifdef __APPLE__
