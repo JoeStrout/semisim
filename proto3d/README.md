@@ -27,7 +27,8 @@ each a stack of the same z rows, so the mesh is fine only near feature edges.
   `bench/` (see `bench/README.md`).
 - `scale3d.ms`: cost against device size, on arrays of 3D CMOS inverters
   (`design3d.designInverterArray`): DC, then an input ramp. `--columns` uses the column
-  mesh; `--dump` writes Jacobians for `bench/`.
+  mesh; `--tol`, `--ltol`, `--predict`, `--tile`, `--overlap`, `--refactor` and `--dcstep` set solver
+  options (see the top of the script); `--dump` writes Jacobians for `bench/`.
 - `view3d.ms`: slice viewer for a 3D NMOS: plan view (x-y) at one depth, and sections
   along (x-z) and across (y-z) the channel; click a panel to move the other slices there.
   Gate and drain controls, fields as in `view2d.ms`. M switches between the column and
@@ -71,7 +72,8 @@ otherwise.
    0.002 VT in DC and 0.15 VT after the ramp.
 
 On the 2x2 inverter array the column mesh has 137k cells against 230k, and a time step
-takes 2.5 s against 7.8 s (`scale3d.ms`; see `bench/README.md`).
+took 2.5 s against 7.8 s (`scale3d.ms`; see `bench/README.md`); with float32 tile
+factors and a better refactoring rule, about 1 s, and DC 21 s.
 
 ## Tests (`tests3d.ms`)
 

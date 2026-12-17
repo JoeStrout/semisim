@@ -135,3 +135,73 @@ The predictor saves most: Newton starts each step from the last step's
 change, extrapolated, and takes 4-5 iterations instead of 7-9.  GMRES
 iterations cost about 30 ms each on the column mesh (412k unknowns), and
 are still most of the time.
+
+### The cost of a GMRES iteration
+
+Timed per part on array2x2_0 (tiles 24/2, GMRES tolerance 1e-3, fresh
+factors, 6 iterations; the bench prints this line for tiles):
+
+| Tile factors | Apply (all tile solves) | Matrix product | Rest | Factors in all | Refactor |
+|---|---|---|---|---|---|
+| double (before) | 35 ms | 0.9 ms | 7 ms | 3.8 GB | 1.4 s |
+| float32 (now) | 19.4 ms | 0.9 ms | 2.0 ms | 1.9 GB | 0.54 s |
+
+- Applying the tiles is memory-bound: every iteration reads all the
+  factors, 3.8 GB in 35 ms (about 108 GB/s; 12 threads are only 2.2x faster
+  than one).  So the factors are now float32 (`--double` for the old way):
+  half the bytes, half the time, the same GMRES iterations, and refactoring
+  2.6x faster.  Smaller tiles or less overlap barely help (16/1: 14 ms, but
+  more iterations).
+- "Rest" was mostly GMRES allocating and zeroing all 60 restart vectors (670
+  MB here) on every call; the basis now grows as needed.
+- Accelerate's METIS orderings, computed for several tiles at once, differ
+  from run to run, and at a GMRES tolerance of 1e-3 that sent Newton down
+  slightly different paths every run (e.g. 88 or 101 DC iterations).  That
+  is good enough, so it stays the default; setSolver `repeatable` 1 analyzes
+  the tiles one at a time instead (bench: the default; `--parallel-setup` for
+  the engine's way), which makes the first factorization slower (6.7 s
+  against 1.4 s here, once per device) and runs repeat exactly.  GMRES adds
+  its parallel dot products in a fixed order either way.  (A nested-dissection ordering of our own, from the tiles'
+  geometry, repeats and runs in parallel, but gave 1.5-1.6x METIS's fill.)
+- Tiles are refactored once the stale factors have cost `tileRefactorIters`
+  (default 20) GMRES iterations beyond what fresh ones took, about the cost
+  of a refactorization (was: when one solve took twice the iterations).
+
+In the engine (scale3d.ms 2 2 --columns, the new settings above):
+
+| Column mesh, 2x2 array | DC | Per time step | GMRES it. per step |
+|---|---|---|---|
+| before (double factors) | 69 s | 2.5 s | 79 |
+| float32 factors | 46 s | 1.57 s | 79 |
+| + refactor rule | 71 s | 1.13 s | 44 |
+
+The time steps gained 2.2x.  DC's Newton count swung with any change to
+the preconditioner (74 to 92 iterations for refactor thresholds 20 to 80,
+and 74 with the old rule): its continuation steps were often heavily damped
+(alpha 0.02), and that, not GMRES, was DC's real cost.
+
+### DC
+
+Traced with SEMISIM_TRACE: below VDD of about 10 VT both transistors of an
+inverter are off and its output sits near 0; between VDD 10 and 19 the PMOS
+turns on and the output jumps about 18 VT to follow VDD.  Newton, linearized
+at a transistor in subthreshold, asks for 30-160 VT at once, and with every
+update scaled down to 1 VT it crawled there in 15-20 iterations (each one a
+full solve).  Two changes:
+
+- Newton's largest potential change per iteration is now 4 VT
+  (setSolver `maxDphi`; was 1).  All the tests pass at 4 and at 8, and run
+  faster (tests_columns 53 s to 32 s, tests3d 9 s to 6 s).
+- Relative density changes count down to a floor of 1e-6 ni^2: depleted
+  regions hold densities of 1e-28 and less, whose meaningless changes kept
+  Newton iterating (about 5 extra iterations per continuation step).
+
+| scale3d --columns | DC before | DC after | Per time step after |
+|---|---|---|---|
+| 1x1 (sparse LU) | 6.5 s, 69 Newton it. | 4.1 s, 47 | 0.33 s |
+| 2x2 (tiles) | 71-96 s, 88-95 | 21 s, 40 | 0.95 s |
+
+Tried and not kept: a GMRES tolerance of 1e-4 or 1e-5 (fewer Newton
+iterations, 34 and 32, but 25 s and 31 s); scaling the floating-node rows
+of the bordered system (no change); larger first continuation steps
+(`--dcstep` 8: 22 s; 20: 19 s; 40: fails once, 52 s).

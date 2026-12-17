@@ -520,6 +520,7 @@ bool Device::TileStep(std::vector<std::vector<double>>& rhs, const std::vector<s
 				for (auto& e : tileY[j]) yk[e.first] = 0;
 			}
 			factorsValid = true;
+			tileExtraIters = 0;
 		}
 		Bordered op{M + K, M, K, &sp.Matrix(), &Bs, &Cs, &D};
 		BorderedPre pre;
@@ -535,8 +536,14 @@ bool Device::TileStep(std::vector<std::vector<double>>& rhs, const std::vector<s
 			refactor = true;       // try again with fresh tile factors
 			continue;
 		}
+		// Refactor (next time) once the iterations the stale factors have
+		// cost beyond a fresh set's add up to about what a refactorization
+		// costs (counted in iterations, so runs are repeatable).
 		if (refactor) tileIters0 = it;
-		else if (it > std::max(2 * tileIters0, tileIters0 + 10)) factorsValid = false;   // refactor next time
+		else if (it > tileIters0) {
+			tileExtraIters += it - tileIters0;
+			if (tileExtraIters > params.tileRefactorIters) factorsValid = false;
+		}
 		for (long i = 0; i < M; i++) rhs[0][i] = x[i] * cs[i];
 		for (int k = 0; k < K; k++) dv[k] = x[M + k];
 		tSolve += Now() - t0;
@@ -814,20 +821,24 @@ int Device::Newton(double dt, int maxIter, double tol) {
 		}
 		std::vector<double>& d = rhs[0];
 
-		// damped update: potential steps of at most 1 VT; densities may fall by
-		// at most a factor of 10 per iteration
+		// damped update: potential steps of at most maxDphi; densities may fall
+		// by at most a factor of 10 per iteration
 		double maxPhi = 0, maxRel = 0;
 		for (int c = 0; c < N; c++) maxPhi = std::max(maxPhi, std::fabs(d[3L*c]));
 		for (double v : dv) maxPhi = std::max(maxPhi, std::fabs(v));
-		double alpha = maxPhi > 1 ? 1 / maxPhi : 1;
+		const double cap = params.maxDphi > 0 ? params.maxDphi : 1;
+		double alpha = maxPhi > cap ? cap / maxPhi : 1;
+		// relative density changes count down to a floor (far below any
+		// density that matters: depleted regions reach 1e-30 and less)
+		const double floorD = 1e-6 * ni2;
 		for (int c = 0; c < N; c++) {
 			if (metal[c]) continue;
 			long a = 3L*c;
 			phi[c] += alpha * d[a];
 			if (!si[c]) continue;
-			maxRel = std::max(maxRel, std::fabs(d[a+1]) / n[c]);
+			maxRel = std::max(maxRel, std::fabs(d[a+1]) / std::max(n[c], floorD));
 			n[c] = std::max(n[c] + alpha * d[a+1], n[c] / 10);
-			maxRel = std::max(maxRel, std::fabs(d[a+2]) / p[c]);
+			maxRel = std::max(maxRel, std::fabs(d[a+2]) / std::max(p[c], floorD));
 			p[c] = std::max(p[c] + alpha * d[a+2], p[c] / 10);
 		}
 		if (K > 0) {
@@ -837,7 +848,13 @@ int Device::Newton(double dt, int maxIter, double tol) {
 		lastIterations = it;
 		iterCount++;
 		if (!(maxPhi == maxPhi) || !(maxRel == maxRel)) { message = "Newton: NaN"; factorsValid = false; return 0; }
-		if (std::getenv("SEMISIM_TRACE")) std::fprintf(stderr, "newton %d: dphi %.3g rel %.3g alpha %.3g gmres %d%s\n", it, maxPhi, maxRel, alpha, sp.lastIterations, tiles && refactor ? " (refactor)" : "");
+		if (std::getenv("SEMISIM_TRACE")) {
+			double mdv = 0; for (double v : dv) mdv = std::max(mdv, std::fabs(v));
+			int cmax = 0; double big = 0, cnt = 0;
+			for (int c = 0; c < N; c++) { double a = std::fabs(d[3L*c]); if (a > big) { big = a; cmax = c; } if (a > 1) cnt++; }
+			std::fprintf(stderr, "newton %d: dphi %.3g rel %.3g alpha %.3g gmres %d%s  [dv %.3g; cell max %.3g at %d (%s), %g cells > 1]\n", it, maxPhi, maxRel, alpha, sp.lastIterations, tiles && refactor ? " (refactor)" : "",
+				mdv, big, cmax, si[cmax] ? "si" : metal[cmax] ? "metal" : "ox", cnt);
+		}
 		if (maxPhi < tol && maxRel < tol) return it;
 		// With kept factors, refactor when the step stops shrinking fast enough.
 		double step = std::max(maxPhi, maxRel);
@@ -1181,6 +1198,11 @@ bool Device::SolveDC(const std::vector<int>& which, const std::vector<double>& v
 		Snapshot snap = Save();
 		Predict(tryF - frac);
 		int it = Solve(0);
+		if (std::getenv("SEMISIM_TRACE")) {
+			std::fprintf(stderr, "DC step to %.4f (step %.4f): %s after %d; nodes", tryF, tryF - frac, it ? "ok" : "FAILED", it ? it : lastIterations);
+			for (auto& nd : nodes) std::fprintf(stderr, " %s=%.3f%s", nd.name.c_str(), nd.v, nd.floating ? "(f)" : "");
+			std::fprintf(stderr, "\n");
+		}
 		if (it) {
 			RecordChange(snap, tryF - frac);
 			frac = tryF;

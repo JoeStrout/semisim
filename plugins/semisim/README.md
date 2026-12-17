@@ -8,7 +8,7 @@ plugins work).
 | `engine.h`, `engine.cpp` | The reference engine. Plain C++17, no MiniScript dependencies |
 | `band.h` | Banded LU with partial pivoting (float or double) |
 | `strips.h` | Parallel strip solver for the Newton systems (exact LU, one thread per strip) |
-| `sparse.h` | Sparse solvers for 3D: Accelerate sparse LU, GMRES + block ILU, GMRES + tiles (see proto3d/bench/README.md) |
+| `sparse.h` | Sparse solvers for 3D: Accelerate sparse LU, GMRES + block ILU, GMRES + tiles (float32 tile factors; see proto3d/bench/README.md) |
 | `plugin.cmake` | Links Apple's Accelerate framework on macOS |
 | `plugin.cpp` | MiniScript bindings: the `semisim` module |
 | `test.ms` | Tests of `semisim.bandSolve` |
@@ -58,13 +58,15 @@ these functions directly.
 | `status(dev)` | time, lastDt, newtonTotal, lastIterations, message, solver timings, iteration and factorization counts (Gummel: outer iterations, scalar factorizations, linearCount), solver (band, sparse LU, tiles or GMRES+ILU), gmresIterations, gmresTotal (cumulative), tiles |
 | `setSingle(dev, single)` | float32 (1) or float64 (0) linear solves |
 | `setThreads(dev, threads)` | Strips (threads) for the Newton solver; 0: automatic (2) |
-| `setSolver(dev, options)` | Any of single, threads, tol (Newton tolerance, default 1e-8), reuse (0: factor every iteration; r: keep the factored Jacobian until an iteration shrinks the step by less than r); linear (0 automatic: banded in 2D; in 3D sparse LU, or tiles above 50k cells; 1 banded; 2 sparse: direct LU on macOS 15.5+, else GMRES + ILU(2); 3 GMRES + ILU; 4 GMRES + tiles), linearTol (GMRES tolerance, default 1e-8), tileSize and tileOverlap (default 24 and 2 columns), predict (1: start each time step, and each DC continuation step, from the last one's change, extrapolated); experimental: gummel (1: Gummel iteration instead of Newton), gummelRelax (1: Poisson step with the carriers' conductivity; needed for transients), gummelDtDC (its pseudo time step in DC with a floating output, default 1000), gummelInner, gummelMax; for solver experiments, dumpPath and dumpCount (write the next dumpCount Newton Jacobians to dumpPath_K.bin; see proto3d/bench) |
+| `setSolver(dev, options)` | Any of single, threads, tol (Newton tolerance, default 1e-8), maxDphi (Newton's largest potential change per iteration, default 4 VT), reuse (0: factor every iteration; r: keep the factored Jacobian until an iteration shrinks the step by less than r); linear (0 automatic: banded in 2D; in 3D sparse LU, or tiles above 50k cells; 1 banded; 2 sparse: direct LU on macOS 15.5+, else GMRES + ILU(2); 3 GMRES + ILU; 4 GMRES + tiles), linearTol (GMRES tolerance, default 1e-8), tileSize and tileOverlap (default 24 and 2 columns), tileRefactorIters (refactor the tiles once stale factors have cost this many GMRES iterations beyond fresh ones, default 20), repeatable (1: analyze the tiles one at a time so that runs repeat exactly; 0, the default: in parallel, a faster setup, with results that vary at about the solver tolerances), predict (1: start each time step, and each DC continuation step, from the last one's change, extrapolated); experimental: gummel (1: Gummel iteration instead of Newton), gummelRelax (1: Poisson step with the carriers' conductivity; needed for transients), gummelDtDC (its pseudo time step in DC with a floating output, default 1000), gummelInner, gummelMax; for solver experiments, dumpPath and dumpCount (write the next dumpCount Newton Jacobians to dumpPath_K.bin; see proto3d/bench) |
 | `bandSolve(rows, cols, vals, rhs, single)` | General banded solve from triplets |
 
 `info semisim.create` (and so on) shows each function's full note.
 
 With the environment variable `SEMISIM_TRACE` set, the engine prints each Newton
-iteration's step sizes, damping and GMRES iterations to stderr.
+iteration's step sizes, damping and GMRES iterations (and where the largest potential
+step is: in a floating node, or in which cell), and each DC continuation step with the
+node voltages, to stderr.
 
 ## Speed, and what next
 

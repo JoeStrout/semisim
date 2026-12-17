@@ -57,6 +57,11 @@ struct Params {
 	bool single = false;   // float32 linear solves
 	int threads = 0;       // strips factored in parallel (0: automatic)
 	double tol = 1e-8;     // Newton convergence: largest potential step (VT) and relative density step
+	// Newton's largest potential change per iteration (VT): the whole update
+	// is scaled down to it.  4 rather than 1: an output that jumps when a
+	// transistor turns on gets there in a few iterations, not 20 (all the
+	// tests agree).
+	double maxDphi = 4;
 	// Factorization reuse (a chord / modified Newton method): 0 = factor every
 	// iteration.  Otherwise keep the factored Jacobian, across iterations,
 	// DC continuation steps and time steps, and refactor only when an
@@ -81,6 +86,11 @@ struct Params {
 	// log densities, floating-node voltages), scaled by the ratio of the steps.
 	bool predict = false;
 	int tileOverlap = 2;      // tiles: columns of overlap on each side
+	int tileRefactorIters = 20;  // tiles: refactor once stale factors have cost this many extra GMRES iterations
+	// Tiles: analyze the tiles one at a time, so that runs repeat exactly
+	// (false, the default: in parallel, a faster setup; results vary from
+	// run to run at about the solver tolerances, which is good enough).
+	bool repeatable = false;
 };
 
 // An electrode: all metal with one name, plus unnamed conductors ("metalK").
@@ -251,7 +261,8 @@ private:
 	              bool refactor, bool transient);
 	std::vector<std::vector<std::pair<long, double>>> tileY, tileC;   // sparse
 	std::vector<double> tileS;
-	int tileIters0 = 0;
+	int tileIters0 = 0;                    // GMRES iterations with fresh tile factors
+	int tileExtraIters = 0;                // GMRES iterations beyond tileIters0 since then
 public:
 	// Strips the Newton solver uses at present (after the first solve).
 	int StripCount() const { return params.single ? sf.StripCount() : sd.StripCount(); }
@@ -275,6 +286,7 @@ private:
 			s->tol = params.linearTol;
 			s->graph = &graph;
 			s->tileSize = params.tileSize; s->tileOverlap = params.tileOverlap;
+			s->repeatable = params.repeatable;
 			if (m == SparseSystem::Tiles && !s->UsesTiles()) s->method = SparseSystem::Iterative;
 		}
 		sp.blockSize = 3; spEq.blockSize = 1;

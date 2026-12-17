@@ -11,6 +11,8 @@
 //    --overlap O      tile overlap in columns (default 2)
 //    --tol t          GMRES relative residual (default 1e-8)
 //    --threads n      threads for tiles and GMRES (default: one per core)
+//    --double         tiles: double factors (default float32)
+//    --parallel-setup tiles: METIS orderings in parallel (faster, not repeatable)
 //
 //  Every method solves the same system, scaled so that the unknowns are
 //  dphi (VT), dn/n and dp/p (Newton's own convergence measure) and each row's
@@ -27,7 +29,9 @@
 //    tiles     GMRES preconditioned by restricted additive Schwarz: the grid's
 //              columns split into T x T tiles (full depth), each extended by
 //              O columns on every side and factored by sparse LU, in parallel;
-//              each tile's solution is kept on its own columns only
+//              each tile's solution is kept on its own columns only; prints
+//              the time per preconditioner apply, matvec and the rest of each
+//              GMRES iteration, and the factors' size
 //
 
 #include "strips.h"
@@ -243,6 +247,7 @@ int main(int argc, char** argv) {
 	if (__builtin_available(macOS 15.5, *)) {
 	std::set<std::string> only;
 	int tileT = 24, tileO = 2;
+	bool tileDouble = false, tileParallel = false;
 	double tol = 1e-8;
 	auto want = [&](const char* m) { return only.empty() ? std::strcmp(m, "tiles") != 0 : only.count(m) > 0; };
 	for (int a = 1; a < argc; a++) {
@@ -261,6 +266,8 @@ int main(int argc, char** argv) {
 		if (!std::strcmp(argv[a], "--tile") && a + 1 < argc) { tileT = std::atoi(argv[++a]); continue; }
 		if (!std::strcmp(argv[a], "--overlap") && a + 1 < argc) { tileO = std::atoi(argv[++a]); continue; }
 		if (!std::strcmp(argv[a], "--tol") && a + 1 < argc) { tol = std::atof(argv[++a]); continue; }
+		if (!std::strcmp(argv[a], "--double")) { tileDouble = true; continue; }
+		if (!std::strcmp(argv[a], "--parallel-setup")) { tileParallel = true; continue; }
 		if (!std::strcmp(argv[a], "--threads") && a + 1 < argc) { ThreadLimit() = std::atoi(argv[++a]); continue; }
 		Problem P;
 		if (!Load(argv[a], P)) { std::printf("can't read %s\n", argv[a]); continue; }
@@ -381,6 +388,8 @@ int main(int argc, char** argv) {
 
 		if (want("tiles")) {
 			TilePreconditioner tl;
+			tl.single = !tileDouble;
+			tl.parallelSymbolic = tileParallel;
 			t0 = Now();
 			{ ColumnGraph g = ColumnGraph::Tensor(P.Nx, P.Ny, P.Nz); tl.Build(P.A, g, 3, tileT, tileO); }
 			t1 = Now();
@@ -389,10 +398,19 @@ int main(int argc, char** argv) {
 			tl.Factor(P.A);                 // numeric only, as a refactorization
 			t3 = Now();
 			std::vector<double> x(P.M);
-			int it = Gmres(P.A, tl, P.b.data(), x.data(), tol);
+			struct TOp { const Csr* A; long n; mutable double t = 0; mutable int k = 0;
+				void MatVec(const double* x, double* y) const { double s = Now(); A->MatVec(x, y); t += Now() - s; k++; } };
+			struct TPre : Preconditioner { Preconditioner* p; double t = 0; int k = 0;
+				void Apply(const double* r, double* z) override { double s = Now(); p->Apply(r, z); t += Now() - s; k++; } };
+			TOp op{&P.A, P.A.n}; TPre tp; tp.p = &tl;
+			int it = Gmres(op, tp, P.b.data(), x.data(), tol);
 			t4 = Now();
+			std::printf("  per iteration (%d): apply %.1f ms each, matvec %.1f ms each, rest %.1f ms per it\n", it,
+			            1e3 * tp.t / tp.k, 1e3 * op.t / op.k, 1e3 * (t4 - t3 - tp.t - op.t) / it);
 			long local = 0;
-			for (auto& t : tl.tiles) local += (long)t.glob.size();
+			size_t fb = 0;
+			for (auto& t : tl.tiles) { local += (long)t.glob.size(); fb += t.lu.FactorBytes(); }
+			std::printf("  tile factors %.0f MB in all\n", fb / 1e6);
 			char name[32], extra[96];
 			std::snprintf(name, sizeof name, "tiles %d/%d", tileT, tileO);
 			std::snprintf(extra, sizeof extra, "(%zu tiles, %.2fx unknowns; first factor %.3f s)",

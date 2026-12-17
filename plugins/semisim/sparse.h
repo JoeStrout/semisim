@@ -133,7 +133,8 @@ inline int Gmres(const Op& A, Preconditioner& M, const double* b, double* x,
 	std::fill(x, x + n, 0.0);
 	double bn = Norm2(b, n);
 	if (bn == 0) return 0;
-	std::vector<std::vector<double>> V(restart + 1, std::vector<double>(n)), Z(restart, std::vector<double>(n));
+	// the Krylov basis grows as needed (a full one is restart * n * 16 bytes)
+	std::vector<std::vector<double>> V(1, std::vector<double>(n)), Z;
 	std::vector<double> H((restart + 1) * restart), cs(restart), sn(restart), g(restart + 1), w(n), y(restart);
 	int total = 0;
 	while (total < maxIt) {
@@ -147,12 +148,16 @@ inline int Gmres(const Op& A, Preconditioner& M, const double* b, double* x,
 		int j = 0;
 		bool done = false;
 		while (j < restart && total < maxIt) {
+			if ((int)Z.size() <= j) Z.emplace_back(n);
+			if ((int)V.size() <= j + 1) V.emplace_back(n);
 			M.Apply(V[j].data(), Z[j].data());
 			A.MatVec(Z[j].data(), w.data());
 			// classical Gram-Schmidt, twice (two parallel passes each)
 			for (int i = 0; i <= j; i++) H[i*restart + j] = 0;
 			for (int pass = 0; pass < 2; pass++) {
+				// partial sums per chunk, added in chunk order (so runs repeat exactly)
 				std::vector<double> h(j + 1, 0.0);
+				std::vector<std::pair<long, std::vector<double>>> parts;
 				std::mutex mu;
 				ParallelRange(n, [&](long lo, long hi) {
 					std::vector<double> part(j + 1, 0.0);
@@ -163,8 +168,10 @@ inline int Gmres(const Op& A, Preconditioner& M, const double* b, double* x,
 						part[i] = acc;
 					}
 					std::lock_guard<std::mutex> lock(mu);
-					for (int i = 0; i <= j; i++) h[i] += part[i];
+					parts.push_back({lo, std::move(part)});
 				}, 8192);
+				std::sort(parts.begin(), parts.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+				for (auto& pt : parts) for (int i = 0; i <= j; i++) h[i] += pt.second[i];
 				ParallelRange(n, [&](long lo, long hi) {
 					for (int i = 0; i <= j; i++) {
 						const double* vi = V[i].data();
@@ -347,18 +354,28 @@ private:
 
 #ifdef __APPLE__
 // Accelerate's sparse LU (needs macOS 15.5 at run time: check Available()).
+// With single = true (set before Symbolic) the factors are float32: half the
+// memory and half the solve time (solves are memory-bound), at about 1e-4
+// accuracy -- plenty for a preconditioner.
 struct AccelerateLU {
 	static bool Available() {
 		if (__builtin_available(macOS 15.5, *)) return true;
 		return false;
 	}
+	bool single = false;
 	bool haveSym = false, haveNum = false;
 	SparseOpaqueSymbolicFactorization sym;
 	SparseOpaqueFactorization_Double num;
+	SparseOpaqueFactorization_Float numF;
 	SparseMatrix_Double A;
+	SparseMatrix_Float AF;
+	const double* data = nullptr;
+	std::vector<float> dataF, xbF;   // float32 values and solve vector
+	std::vector<double> ws;          // solve workspace (no allocation per solve)
 
-	// The pattern, in compressed columns (kept alive by the caller).
-	bool Symbolic(int n, long* colStarts, int* rows, double* data) __attribute__((availability(macos, introduced=15.5))) {
+	// The pattern, in compressed columns (kept alive by the caller, whose
+	// data the next Numeric reads).
+	bool Symbolic(int n, long* colStarts, int* rows, double* vals) __attribute__((availability(macos, introduced=15.5))) {
 		Release();
 		SparseAttributes_t at = {};
 		at.kind = SparseOrdinary;
@@ -368,7 +385,14 @@ struct AccelerateLU {
 		A.structure.rowIndices = rows;
 		A.structure.attributes = at;
 		A.structure.blockSize = 1;
-		A.data = data;
+		A.data = vals;
+		data = vals;
+		if (single) {
+			dataF.resize(colStarts[n]);
+			xbF.resize(n);
+			AF.structure = A.structure;
+			AF.data = dataF.data();
+		}
 		SparseSymbolicFactorOptions o = {};
 		o.control = SparseDefaultControl;
 		o.orderMethod = SparseOrderMetis;
@@ -379,17 +403,39 @@ struct AccelerateLU {
 		return haveSym;
 	}
 	bool Numeric() __attribute__((availability(macos, introduced=15.5))) {
-		if (haveNum) SparseRefactor(A, &num);
-		else { num = SparseFactor(sym, A); haveNum = true; }
-		return num.status == SparseStatusOK;
+		size_t need;
+		bool ok;
+		if (single) {
+			for (size_t q = 0; q < dataF.size(); q++) dataF[q] = (float)data[q];
+			if (haveNum) SparseRefactor(AF, &numF);
+			else { numF = SparseFactor(sym, AF); haveNum = true; }
+			need = numF.solveWorkspaceRequiredStatic + numF.solveWorkspaceRequiredPerRHS;
+			ok = numF.status == SparseStatusOK;
+		} else {
+			if (haveNum) SparseRefactor(A, &num);
+			else { num = SparseFactor(sym, A); haveNum = true; }
+			need = num.solveWorkspaceRequiredStatic + num.solveWorkspaceRequiredPerRHS;
+			ok = num.status == SparseStatusOK;
+		}
+		if (ws.size() * sizeof(double) < need) ws.resize(need / sizeof(double) + 2);
+		return ok;
 	}
 	void Solve(double* xb) __attribute__((availability(macos, introduced=15.5))) {
-		DenseVector_Double d = {(int)A.structure.columnCount, xb};
-		SparseSolve(num, d);
+		int n = (int)A.structure.columnCount;
+		if (single) {
+			for (int i = 0; i < n; i++) xbF[i] = (float)xb[i];
+			DenseMatrix_Float d = {n, 1, n, SparseAttributes_t(), xbF.data()};
+			SparseSolve(numF, d, (void*)ws.data());
+			for (int i = 0; i < n; i++) xb[i] = xbF[i];
+		} else {
+			DenseMatrix_Double d = {n, 1, n, SparseAttributes_t(), xb};
+			SparseSolve(num, d, (void*)ws.data());
+		}
 	}
+	size_t FactorBytes() const { return haveSym ? (single ? sym.factorSize_Float : sym.factorSize_Double) : 0; }
 	void Release() {
 		if (__builtin_available(macOS 15.5, *)) {
-			if (haveNum) SparseCleanup(num);
+			if (haveNum) { if (single) SparseCleanup(numF); else SparseCleanup(num); }
 			if (haveSym) SparseCleanup(sym);
 		}
 		haveNum = haveSym = false;
@@ -413,6 +459,8 @@ struct TilePreconditioner : Preconditioner {
 		bool symbolic = false;
 	};
 	std::vector<Tile> tiles;
+	bool single = true;              // float32 tile factors (set before the first Factor)
+	bool parallelSymbolic = false;   // METIS orderings in parallel: faster setup, but not repeatable
 
 	// The tiles' patterns, for a column mesh with B unknowns per cell
 	// (unknown B*c + q of cell c = k*Nz + iz): the columns are split by
@@ -487,13 +535,21 @@ struct TilePreconditioner : Preconditioner {
 	bool Factor(const Csr& A) {
 		std::atomic<bool> ok(true);
 		if (__builtin_available(macOS 15.5, *)) {
+			// The symbolic analyses (METIS orderings) one at a time, unless
+			// parallelSymbolic: run concurrently, they come out a little
+			// differently from run to run.
+			auto symbolic = [&](Tile& tl) {
+				if (tl.symbolic) return true;
+				tl.lu.single = single;
+				if (!tl.lu.Symbolic((int)tl.glob.size(), tl.cs.data(), tl.rows.data(), tl.vals.data())) return false;
+				tl.symbolic = true;
+				return true;
+			};
+			if (!parallelSymbolic) for (Tile& tl : tiles) if (!symbolic(tl)) return false;
 			ParallelFor((int)tiles.size(), [&](int k) {
 				Tile& tl = tiles[k];
+				if (!symbolic(tl)) { ok = false; return; }
 				for (size_t q = 0; q < tl.vals.size(); q++) tl.vals[q] = A.v[tl.from[q]];
-				if (!tl.symbolic) {
-					if (!tl.lu.Symbolic((int)tl.glob.size(), tl.cs.data(), tl.rows.data(), tl.vals.data())) { ok = false; return; }
-					tl.symbolic = true;
-				}
 				if (!tl.lu.Numeric()) ok = false;
 			});
 		} else {
@@ -522,6 +578,7 @@ public:
 	int blockSize = 3;             // unknowns per cell (for ILU and tiles)
 	const ColumnGraph* graph = nullptr;   // the column layout (for tiles)
 	int tileSize = 24, tileOverlap = 2;
+	bool repeatable = false;       // tiles: set up so that runs repeat exactly (see TilePreconditioner)
 	double tol = 1e-8;             // GMRES relative residual (scaled system)
 	int lastIterations = 0;        // GMRES iterations in the last Solve (largest over its right-hand sides)
 	bool failed = false;           // GMRES did not converge in the last Solve
@@ -701,7 +758,11 @@ private:
 		symbolicDone = false;
 #ifdef __APPLE__
 		lu.Release();
-		if (kind == 2) { tiles.Build(A, *graph, blockSize, tileSize, tileOverlap); return; }
+		if (kind == 2) {
+			tiles.parallelSymbolic = !repeatable;
+			tiles.Build(A, *graph, blockSize, tileSize, tileOverlap);
+			return;
+		}
 #endif
 		if (kind == 1) {
 			// transpose the pattern into compressed columns
